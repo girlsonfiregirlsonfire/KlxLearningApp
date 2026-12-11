@@ -1,0 +1,28 @@
+{
+  "config": {
+    "reference_date": "2026-12-10",
+    "interval_start": "2026-01-01",
+    "interval_end": "2026-12-10",
+    "short_course_max_hours": 20.0,
+    "short_warning_days": 15,
+    "long_warning_days": 30,
+    "cert_warning_days": 60,
+    "default_initial_deadline_days": 30,
+    "include_at_risk_in_compliant": true
+  },
+  "active_employees": 1246,
+  "activities_count": 4730,
+  "ifcam_rows": 1249,
+  "change_report_rows": 3351,
+  "applied_movements": [
+    "M000",
+    "M001",
+    "M002",
+    "M003",
+    "M004",
+    "M005",
+    "M006",
+    "M007",
+    "M008"
+  ]
+}
