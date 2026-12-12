@@ -85,6 +85,7 @@ def _compute_summaries(st: ApplicationState) -> tuple[ComplianceAndKpiEngine, di
         list(st.workflows.certifications.values()),
         raw["df_cat"],
     )
+    st.workflows.track_compliance_transitions(summaries, st.identity)
     return comp_engine, summaries
 
 
@@ -374,6 +375,10 @@ class HubRuntime:
             applied_movement_ids=seen_mov,
         )
         self.state = st
+        # États de conformité initiaux enregistrés sans notification (section 4.1: pas de rétrospectif).
+        baseline_summaries = ComplianceAndKpiEngine(cfg).evaluate_all(
+            id_engine, raw["df_pifor_map"], wf_engine.assignments, list(wf_engine.certifications.values()), raw["df_cat"])
+        wf_engine.track_compliance_transitions(baseline_summaries, id_engine)
         self.snapshots.save_baseline(st, export_dir=self.out_dir)
         return st
 
@@ -418,6 +423,7 @@ class HubRuntime:
             certifications=all_certs,
             df_catalogue=raw["df_cat"],
         )
+        st.workflows.track_compliance_transitions(summaries, st.identity)
         return summaries
 
 

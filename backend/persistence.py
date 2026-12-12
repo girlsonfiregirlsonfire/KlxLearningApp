@@ -59,6 +59,7 @@ def _workflows_to_json(wf: WorkflowEngine) -> dict[str, Any]:
         "approver_identities": wf.approver_identities,
         "notifications": [asdict(n) for n in wf.notifications],
         "seen_notif_keys": sorted(wf._seen_notif_keys),
+        "obligation_states": wf.obligation_states,
         "audit_log": [asdict(e) for e in wf.audit_log],
     }
 
@@ -77,6 +78,7 @@ def _workflows_from_json(wf: WorkflowEngine, data: dict[str, Any]) -> None:
     wf.approver_identities = data["approver_identities"]
     wf.notifications = [NotificationItem(**n) for n in data["notifications"]]
     wf._seen_notif_keys = set(data["seen_notif_keys"])
+    wf.obligation_states = dict(data.get("obligation_states", {}))
     wf.audit_log = [AuditEvent(**e) for e in data["audit_log"]]
     wf.initialized = True
 
