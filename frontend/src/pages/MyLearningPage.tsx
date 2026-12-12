@@ -1,289 +1,357 @@
-import React, { useEffect, useState } from 'react';
-import { Award, BookOpen, KeyRound, CheckSquare } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Award, BookOpen, UserSearch } from 'lucide-react';
 import { useSession } from '../context/SessionContext';
 import { apiFetch } from '../api/client';
-import { PersonItem } from '../types/api';
+import { Certification, LearningPathProgress, PersonItem } from '../types/api';
 import { StatusBadge } from '../components/StatusBadge';
+import { LearningPathCard, ProfileView } from '../components/ProfileView';
+import { Card, Empty, Table, Th, btn, input } from '../components/ui';
 
-export const MyLearningPage: React.FC = () => {
+const emptyCert = {
+  name: '',
+  issuer: '',
+  obtained_date: '',
+  expiration_date: '',
+  role_relevant: true,
+  evidence_ref: '',
+  cost_eur: 0,
+  replaces_cert_id: '',
+};
+
+/** AT08: enregistrement (Employee) avec preuve obligatoire et renouvellement explicitement lié. */
+const CertificationForm: React.FC<{ myCerts: Certification[] }> = ({ myCerts }) => {
   const session = useSession();
-  const [people, setPeople] = useState<PersonItem[]>([]);
-  const [paths, setPaths] = useState<any[]>([]);
-  const [certForm, setCertForm] = useState({
-    name: '',
-    issuer: '',
-    obtained_date: '2026-12-01',
-    expiration_date: '2028-12-01',
-    role_relevant: true,
-    evidence_ref: 'evidence://cert-proof.pdf',
-    cost_eur: 0,
-    replaces_cert_id: '',
-  });
-  const [valCertId, setValCertId] = useState('');
+  const [form, setForm] = useState(emptyCert);
+  const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    Promise.all([
-      apiFetch('/api/people', session),
-      apiFetch('/api/learning-paths', session),
-    ])
-      .then(([pRes, lpRes]) => {
-        setPeople(pRes.items || []);
-        setPaths(lpRes.items || []);
-      })
-      .catch(console.error);
-  }, [session.role, session.email, session.isolated, session.refreshTick]);
-
-  const currentProfile = people[0];
-
-  const handleAcceptRecommendations = async (assignmentId?: string) => {
-    try {
-      await apiFetch('/api/assignments/accept-recommendations', session, {
-        method: 'POST',
-        body: JSON.stringify({
-          employee_email: session.email,
-          assignment_id: assignmentId || null,
-        }),
-      });
-      session.triggerRefresh();
-    } catch (e: any) {
-      alert(e.message);
-    }
-  };
-
-  const handleRegisterCert = async (e: React.FormEvent) => {
+  const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setBusy(true);
     try {
-      await apiFetch('/api/certifications', session, {
+      const cert = await apiFetch<Certification>('/api/certifications', session, {
         method: 'POST',
         body: JSON.stringify({
           employee_email: session.email,
-          ...certForm,
-          cost_eur: Number(certForm.cost_eur),
+          ...form,
+          expiration_date: form.expiration_date || null,
+          cost_eur: Number(form.cost_eur) || 0,
         }),
       });
-      setCertForm({ ...certForm, name: '', issuer: '', replaces_cert_id: '' });
-      alert('Certification registered!');
+      // Section 2.8: une certification payante suit le workflow d'approbation standard.
+      if (Number(form.cost_eur) > 0) {
+        await apiFetch('/api/requests', session, {
+          method: 'POST',
+          body: JSON.stringify({
+            employee_email: session.email,
+            course_id: `CERT:${cert.CertificationID}`,
+            cost_eur: Number(form.cost_eur),
+            duration_hours: 0,
+            justification: `Paid certification: ${form.name} (${form.issuer})`,
+          }),
+        });
+        session.notify(`${cert.CertificationID} registered; paid certification request sent for approval`);
+      } else {
+        session.notify(`${cert.CertificationID} registered — pending Training validation`);
+      }
+      setForm(emptyCert);
       session.triggerRefresh();
-    } catch (e: any) {
-      alert(e.message);
-    }
-  };
-
-  const handleValidateCert = async (state: 'Validated' | 'Rejected') => {
-    if (!valCertId.trim()) return;
-    try {
-      await apiFetch('/api/certifications/validate', session, {
-        method: 'POST',
-        body: JSON.stringify({ cert_id: valCertId.trim(), validation_state: state }),
-      });
-      setValCertId('');
-      alert(`Certification marked as ${state}`);
-      session.triggerRefresh();
-    } catch (e: any) {
-      alert(e.message);
+    } catch (err: any) {
+      session.notify(err.message, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
   return (
-    <div className="space-y-6">
-      {/* Learning Paths (AT17) */}
-      <div className="bg-white p-5 rounded-xl border border-slate-200 space-y-4">
-        <div className="flex items-center gap-2">
-          <BookOpen className="w-4 h-4 text-indigo-600" />
-          <h3 className="text-sm font-bold text-slate-900">Learning Paths Progress (AT17)</h3>
+    <Card title="Register a certification (AT08)" icon={<Award className="w-4 h-4 text-amber-600" />}>
+      <form onSubmit={submit} className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+        <label className="space-y-1">
+          <span className="text-slate-500">Name *</span>
+          <input required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} className={`${input} w-full`} />
+        </label>
+        <label className="space-y-1">
+          <span className="text-slate-500">Issuer *</span>
+          <input required value={form.issuer} onChange={(e) => setForm({ ...form, issuer: e.target.value })} className={`${input} w-full`} />
+        </label>
+        <label className="space-y-1">
+          <span className="text-slate-500">Evidence reference * (any format)</span>
+          <input
+            required
+            placeholder="evidence://my-certificate.pdf"
+            value={form.evidence_ref}
+            onChange={(e) => setForm({ ...form, evidence_ref: e.target.value })}
+            className={`${input} w-full`}
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="text-slate-500">Obtained on *</span>
+          <input
+            required
+            type="date"
+            value={form.obtained_date}
+            onChange={(e) => setForm({ ...form, obtained_date: e.target.value })}
+            className={`${input} w-full`}
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="text-slate-500">Expires on</span>
+          <input
+            type="date"
+            value={form.expiration_date}
+            onChange={(e) => setForm({ ...form, expiration_date: e.target.value })}
+            className={`${input} w-full`}
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="text-slate-500">Cost (EUR) — paid certifications go through approval</span>
+          <input
+            type="number"
+            min={0}
+            step="0.01"
+            value={form.cost_eur}
+            onChange={(e) => setForm({ ...form, cost_eur: Number(e.target.value) })}
+            className={`${input} w-full`}
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="text-slate-500">Renewal of (optional)</span>
+          <select
+            value={form.replaces_cert_id}
+            onChange={(e) => setForm({ ...form, replaces_cert_id: e.target.value })}
+            className={`${input} w-full`}
+          >
+            <option value="">— not a renewal —</option>
+            {myCerts.map((c) => (
+              <option key={c.CertificationID} value={c.CertificationID}>
+                {c.CertificationID} — {c.Name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex items-center gap-2 text-slate-700 sm:pt-5">
+          <input
+            type="checkbox"
+            checked={form.role_relevant}
+            onChange={(e) => setForm({ ...form, role_relevant: e.target.checked })}
+          />
+          Relevant to my role
+        </label>
+        <div className="sm:pt-4">
+          <button type="submit" disabled={busy} className={`${btn.primary} w-full justify-center py-2`}>
+            Register certification
+          </button>
         </div>
+      </form>
+    </Card>
+  );
+};
+
+/** AT08: file de validation Training (seuls les certificats validés et pertinents créent une obligation). */
+const CertificationRegister: React.FC<{ certs: Certification[] }> = ({ certs }) => {
+  const session = useSession();
+  const [onlyPending, setOnlyPending] = useState(true);
+  const shown = certs.filter((c) => !onlyPending || c.ValidationState === 'Pending');
+
+  const decide = async (certId: string, state: 'Validated' | 'Rejected') => {
+    try {
+      await apiFetch('/api/certifications/validate', session, {
+        method: 'POST',
+        body: JSON.stringify({ cert_id: certId, validation_state: state }),
+      });
+      session.notify(`${certId} ${state.toLowerCase()}`);
+      session.triggerRefresh();
+    } catch (e: any) {
+      session.notify(e.message, 'error');
+    }
+  };
+
+  return (
+    <Card
+      title={`Certifications in scope (${shown.length})`}
+      icon={<Award className="w-4 h-4 text-amber-600" />}
+      actions={
+        <label className="flex items-center gap-1.5 text-xs text-slate-600">
+          <input type="checkbox" checked={onlyPending} onChange={(e) => setOnlyPending(e.target.checked)} />
+          Pending only
+        </label>
+      }
+    >
+      {shown.length === 0 ? (
+        <Empty>No certifications.</Empty>
+      ) : (
+        <Table
+          maxH="max-h-96"
+          head={
+            <>
+              <Th>ID</Th>
+              <Th>Employee</Th>
+              <Th>Certification</Th>
+              <Th>Obtained / Expires</Th>
+              <Th>Role-relevant</Th>
+              <Th>Evidence</Th>
+              <Th>State</Th>
+              {session.role === 'Training' && <Th right>Validation</Th>}
+            </>
+          }
+        >
+          {shown.map((c) => (
+            <tr key={c.CertificationID}>
+              <td className="py-1.5 px-3 font-mono">
+                {c.CertificationID}
+                {c.ReplacesCertificationID && (
+                  <div className="text-[10px] text-slate-500">renews {c.ReplacesCertificationID}</div>
+                )}
+              </td>
+              <td className="py-1.5 px-3">{c.EmployeeEmail}</td>
+              <td className="py-1.5 px-3">
+                {c.Name} <span className="text-slate-500">— {c.Issuer}</span>
+              </td>
+              <td className="py-1.5 px-3">
+                {c.ObtainedDate || '—'} / {c.ExpirationDate || 'never'}
+              </td>
+              <td className="py-1.5 px-3">{c.RoleRelevant ? 'Yes' : 'No'}</td>
+              <td className="py-1.5 px-3 text-slate-500 font-mono text-[11px]">{c.EvidenceReference}</td>
+              <td className="py-1.5 px-3">
+                <StatusBadge status={c.ValidationState} />
+              </td>
+              {session.role === 'Training' && (
+                <td className="py-1.5 px-3 text-right whitespace-nowrap space-x-1">
+                  {c.ValidationState === 'Pending' && (
+                    <>
+                      <button onClick={() => decide(c.CertificationID, 'Validated')} className={btn.success}>
+                        Validate
+                      </button>
+                      <button onClick={() => decide(c.CertificationID, 'Rejected')} className={btn.danger}>
+                        Reject
+                      </button>
+                    </>
+                  )}
+                </td>
+              )}
+            </tr>
+          ))}
+        </Table>
+      )}
+    </Card>
+  );
+};
+
+export const MyLearningPage: React.FC = () => {
+  const session = useSession();
+  const [certs, setCerts] = useState<Certification[]>([]);
+  const [paths, setPaths] = useState<LearningPathProgress[]>([]);
+  const [people, setPeople] = useState<PersonItem[]>([]);
+  const [selected, setSelected] = useState('');
+  const [lookup, setLookup] = useState('');
+
+  useEffect(() => {
+    setSelected('');
+    setLookup('');
+  }, [session.role]);
+
+  useEffect(() => {
+    let active = true;
+    const reqs: Promise<any>[] = [
+      apiFetch<{ items: Certification[] }>('/api/certifications', session),
+      apiFetch<{ items: LearningPathProgress[] }>('/api/learning-paths', session),
+    ];
+    if (session.role === 'Manager') reqs.push(apiFetch<{ items: PersonItem[] }>('/api/people', session));
+    Promise.all(reqs)
+      .then(([c, lp, ppl]) => {
+        if (!active) return;
+        setCerts(c.items);
+        setPaths(lp.items);
+        setPeople(ppl?.items ?? []);
+      })
+      .catch((e) => active && session.notify(e.message, 'error'));
+    return () => {
+      active = false;
+    };
+  }, [session.role, session.isolated, session.refreshTick]);
+
+  const pathSummary = useMemo(() => {
+    const by: Record<string, number> = {};
+    paths.forEach((p) => (by[p.status] = (by[p.status] || 0) + 1));
+    return by;
+  }, [paths]);
+
+  if (session.role === 'Employee') {
+    return (
+      <div className="space-y-6">
+        <ProfileView />
+        <CertificationForm myCerts={certs} />
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      <Card title="Open an employee learning profile" icon={<UserSearch className="w-4 h-4 text-indigo-600" />}>
+        <form
+          className="flex flex-wrap items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setSelected(lookup.trim().toLowerCase());
+          }}
+        >
+          {session.role === 'Manager' ? (
+            <select value={lookup} onChange={(e) => setLookup(e.target.value)} className={`${input} w-80`}>
+              <option value="">— select a direct report —</option>
+              {people.map((p) => (
+                <option key={p.person_id} value={p.email}>
+                  {p.full_name} ({p.status})
+                </option>
+              ))}
+            </select>
+          ) : (
+            <input
+              value={lookup}
+              onChange={(e) => setLookup(e.target.value)}
+              placeholder="employee email (e.g. adriana.esteves.00279@example.invalid)"
+              className={`${input} w-96`}
+            />
+          )}
+          <button type="submit" className={btn.primary} disabled={!lookup.trim()}>
+            Open profile
+          </button>
+          {selected && (
+            <button type="button" className={btn.secondary} onClick={() => setSelected('')}>
+              Close
+            </button>
+          )}
+        </form>
+        <p className="text-[11px] text-slate-500 mt-2">
+          Access is enforced by the API: a Manager is denied any employee outside their direct reports.
+        </p>
+      </Card>
+
+      {selected && <ProfileView targetEmail={selected} />}
+
+      <CertificationRegister certs={certs} />
+
+      <Card
+        title={`Learning paths in scope (${paths.length})`}
+        icon={<BookOpen className="w-4 h-4 text-indigo-600" />}
+        actions={
+          <div className="flex gap-1.5">
+            {Object.entries(pathSummary).map(([k, v]) => (
+              <span key={k} className="text-[11px] text-slate-600">
+                <StatusBadge status={k} /> {v}
+              </span>
+            ))}
+          </div>
+        }
+      >
         {paths.length === 0 ? (
-          <p className="text-xs text-slate-500">No learning path assignments in current scope.</p>
+          <Empty>No learning path assignments in current scope.</Empty>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {paths.map((lp: any, idx: number) => (
-              <div key={idx} className="p-4 rounded-lg border border-slate-200 bg-slate-50 space-y-2">
-                <div className="flex justify-between items-start">
-                  <div>
-                    <div className="text-xs font-bold text-slate-900">{lp.path_name || lp.PathID}</div>
-                    <div className="text-[11px] text-slate-500">{lp.employee_email}</div>
-                  </div>
-                  <StatusBadge status={lp.status} />
-                </div>
-                <div className="w-full bg-slate-200 rounded-full h-2">
-                  <div
-                    className="bg-indigo-600 h-2 rounded-full"
-                    style={{ width: `${typeof lp.progress_pct === 'number' ? lp.progress_pct : 0}%` }}
-                  />
-                </div>
-                <div className="flex justify-between text-[11px] text-slate-600">
-                  <span>
-                    Mandatory completed: {lp.completed_mandatory ?? 0} / {lp.total_mandatory ?? 0}
-                  </span>
-                  <span className="font-semibold">
-                    {lp.progress_pct !== null && lp.progress_pct !== undefined ? `${lp.progress_pct}%` : 'N/A'}
-                  </span>
-                </div>
-              </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+            {paths.map((lp) => (
+              <LearningPathCard key={lp.path_assignment_id} lp={lp} showEmployee />
             ))}
           </div>
         )}
-      </div>
-
-      {/* Assignments & Recommendations (AT01) */}
-      {currentProfile && (
-        <div className="bg-white p-5 rounded-xl border border-slate-200 space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <CheckSquare className="w-4 h-4 text-emerald-600" />
-              <h3 className="text-sm font-bold text-slate-900">
-                Assignments & Recommendations ({currentProfile.full_name})
-              </h3>
-            </div>
-            {session.role === 'Employee' && (
-              <button
-                onClick={() => handleAcceptRecommendations()}
-                className="text-xs bg-indigo-600 text-white px-3 py-1.5 rounded-lg hover:bg-indigo-700 font-medium"
-              >
-                Accept All Recommendations
-              </button>
-            )}
-          </div>
-
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-slate-500">
-                  <th className="py-2 px-3">CourseID</th>
-                  <th className="py-2 px-3">Type</th>
-                  <th className="py-2 px-3">Target Date</th>
-                  <th className="py-2 px-3">Status</th>
-                  <th className="py-2 px-3 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {(currentProfile.assignments || []).map((a: any, i: number) => (
-                  <tr key={i}>
-                    <td className="py-2 px-3 font-medium">{a.CourseID}</td>
-                    <td className="py-2 px-3">{a.AssignmentType}</td>
-                    <td className="py-2 px-3">{a.TargetDate || '—'}</td>
-                    <td className="py-2 px-3">
-                      <StatusBadge status={a.Status || 'Assigned'} />
-                    </td>
-                    <td className="py-2 px-3 text-right">
-                      {a.AssignmentType === 'Recommended' && a.Status !== 'Accepted' && session.role === 'Employee' && (
-                        <button
-                          onClick={() => handleAcceptRecommendations(a.AssignmentID)}
-                          className="px-2.5 py-1 bg-indigo-50 text-indigo-700 border border-indigo-200 rounded hover:bg-indigo-100"
-                        >
-                          Accept
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* Platform Access (AT11) */}
-      {currentProfile && currentProfile.platform_access && (
-        <div className="bg-white p-5 rounded-xl border border-slate-200 space-y-3">
-          <div className="flex items-center gap-2">
-            <KeyRound className="w-4 h-4 text-sky-600" />
-            <h3 className="text-sm font-bold text-slate-900">External Platform Access & Associations (AT11)</h3>
-          </div>
-          <pre className="bg-slate-50 p-3 rounded-lg border border-slate-200 text-xs overflow-x-auto">
-            {JSON.stringify(currentProfile.platform_access, null, 2)}
-          </pre>
-        </div>
-      )}
-
-      {/* Certifications Registration & Validation (AT08) */}
-      <div className="bg-white p-5 rounded-xl border border-slate-200 space-y-4">
-        <div className="flex items-center gap-2">
-          <Award className="w-4 h-4 text-amber-600" />
-          <h3 className="text-sm font-bold text-slate-900">Certifications Management (AT08)</h3>
-        </div>
-
-        {session.role === 'Training' && (
-          <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg flex flex-wrap items-center gap-2">
-            <span className="text-xs font-semibold text-amber-900">Training Validation:</span>
-            <input
-              type="text"
-              value={valCertId}
-              onChange={(e) => setValCertId(e.target.value)}
-              placeholder="Certification ID (e.g. CERT-0061)"
-              className="text-xs border border-amber-300 bg-white rounded px-2.5 py-1.5"
-            />
-            <button
-              onClick={() => handleValidateCert('Validated')}
-              className="text-xs bg-emerald-600 text-white px-3 py-1.5 rounded font-medium hover:bg-emerald-700"
-            >
-              Validate
-            </button>
-            <button
-              onClick={() => handleValidateCert('Rejected')}
-              className="text-xs bg-rose-600 text-white px-3 py-1.5 rounded font-medium hover:bg-rose-700"
-            >
-              Reject
-            </button>
-          </div>
-        )}
-
-        <form onSubmit={handleRegisterCert} className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-          <input
-            required
-            placeholder="Certification Name"
-            value={certForm.name}
-            onChange={(e) => setCertForm({ ...certForm, name: e.target.value })}
-            className="border border-slate-200 rounded-lg px-3 py-2"
-          />
-          <input
-            required
-            placeholder="Issuer (e.g. AWS, PMI)"
-            value={certForm.issuer}
-            onChange={(e) => setCertForm({ ...certForm, issuer: e.target.value })}
-            className="border border-slate-200 rounded-lg px-3 py-2"
-          />
-          <input
-            required
-            placeholder="Evidence Ref (evidence://...)"
-            value={certForm.evidence_ref}
-            onChange={(e) => setCertForm({ ...certForm, evidence_ref: e.target.value })}
-            className="border border-slate-200 rounded-lg px-3 py-2"
-          />
-          <input
-            type="date"
-            value={certForm.obtained_date}
-            onChange={(e) => setCertForm({ ...certForm, obtained_date: e.target.value })}
-            className="border border-slate-200 rounded-lg px-3 py-2"
-          />
-          <input
-            type="date"
-            value={certForm.expiration_date}
-            onChange={(e) => setCertForm({ ...certForm, expiration_date: e.target.value })}
-            className="border border-slate-200 rounded-lg px-3 py-2"
-          />
-          <input
-            placeholder="Replaces Cert ID (optional renewal)"
-            value={certForm.replaces_cert_id}
-            onChange={(e) => setCertForm({ ...certForm, replaces_cert_id: e.target.value })}
-            className="border border-slate-200 rounded-lg px-3 py-2"
-          />
-          <label className="flex items-center gap-2 text-slate-700">
-            <input
-              type="checkbox"
-              checked={certForm.role_relevant}
-              onChange={(e) => setCertForm({ ...certForm, role_relevant: e.target.checked })}
-            />
-            Role Relevant
-          </label>
-          <button
-            type="submit"
-            className="sm:col-span-2 bg-indigo-600 text-white py-2 px-4 rounded-lg font-medium hover:bg-indigo-700"
-          >
-            Register Certification
-          </button>
-        </form>
-      </div>
+      </Card>
     </div>
   );
 };

@@ -22,6 +22,7 @@ class BusinessRulesConfig:
     cert_warning_days: int = 60
     default_initial_deadline_days: int = 30
     include_at_risk_in_compliant: bool = True
+    default_language: str = "2"  # Section 3.4: langue IFCAM par défaut (2 = English)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -34,6 +35,7 @@ class BusinessRulesConfig:
             "cert_warning_days": self.cert_warning_days,
             "default_initial_deadline_days": self.default_initial_deadline_days,
             "include_at_risk_in_compliant": self.include_at_risk_in_compliant,
+            "default_language": self.default_language,
         }
 
 

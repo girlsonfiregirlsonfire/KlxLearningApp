@@ -6,11 +6,23 @@ from typing import Any
 
 import pandas as pd
 
-from identity import IdentityAndActivityEngine, parse_float_value
+from identity import IdentityAndActivityEngine, canonical_provider, parse_float_value
 from ifcam_sync import clean_str
 from loader import parse_bool_flex, parse_date_flex
 
 APPROVAL_SEQUENCE = ["Manager", "Training", "Finance"]
+
+_ASSIGNMENT_TYPES = {
+    "mandatory": "Mandatory",
+    "recommended": "Recommended",
+    "recommendation": "Recommended",  # libellé utilisé par Training_Assignments.csv
+    "voluntary": "Voluntary",
+}
+
+
+def normalize_assignment_type(raw: Any) -> str:
+    s = clean_str(raw)
+    return _ASSIGNMENT_TYPES.get(s.lower(), s)
 
 
 @dataclass
@@ -141,6 +153,7 @@ class WorkflowEngine:
                     "Provider": clean_str(r.get("Provider")),
                     "ProviderContentID": clean_str(r.get("ProviderContentID")),
                     "Title": clean_str(r.get("Title")),
+                    "Description": clean_str(r.get("Description")),
                     "Category": clean_str(r.get("Category")),
                     "DurationHours": parse_float_value(r.get("DurationHours")),
                     "CostEUR": parse_float_value(r.get("CostEUR")) or 0.0,
@@ -151,14 +164,16 @@ class WorkflowEngine:
 
         if not df_assignments.empty:
             for _, r in df_assignments.iterrows():
+                a_type = normalize_assignment_type(r.get("Type"))
                 self.assignments.append({
                     "AssignmentID": clean_str(r.get("AssignmentID")),
                     "EmployeeEmail": clean_str(r.get("EmployeeEmail")).lower(),
                     "CourseID": clean_str(r.get("CourseID")),
-                    "Type": clean_str(r.get("Type")),
+                    "Type": a_type,
+                    "SourceType": clean_str(r.get("Type")),
                     "AssignedDate": clean_str(r.get("AssignedDate")),
                     "TargetDate": clean_str(r.get("TargetDate")),
-                    "Status": "Accepted" if clean_str(r.get("Type")).lower() != "recommended" else "Recommended",
+                    "Status": "Recommended" if a_type == "Recommended" else "Accepted",
                     "Provenance": clean_str(r.get("Provenance")),
                 })
 
@@ -217,7 +232,7 @@ class WorkflowEngine:
         if not df_access.empty:
             for _, r in df_access.iterrows():
                 em = clean_str(r.get("EmployeeEmail")).lower()
-                prov = clean_str(r.get("Provider"))
+                prov = canonical_provider(r.get("Provider"))
                 if em and prov:
                     self.platform_access[(em, prov.lower())] = {
                         "AccessID": clean_str(r.get("AccessID")),
@@ -293,6 +308,33 @@ class WorkflowEngine:
                 return st
         return None
 
+    def stage_recipient(self, req: dict[str, Any], stage: str, id_engine: IdentityAndActivityEngine | None) -> str:
+        """Le Manager d'étape est le manager RH direct du demandeur; Training/Finance sont configurés par Training."""
+        if stage == "Manager" and id_engine is not None:
+            req_pid = id_engine.resolve_email(req.get("EmployeeEmail"))
+            for mgr_pid, reports in id_engine.direct_reports.items():
+                if req_pid and req_pid in reports:
+                    return id_engine.employees[mgr_pid].primary_email
+            return ""
+        return self.approver_identities.get(stage, "")
+
+    def can_act_on_request(
+        self,
+        actor_email: str,
+        actor_role: str,
+        req: dict[str, Any],
+        id_engine: IdentityAndActivityEngine | None,
+    ) -> bool:
+        if actor_role == "Manager":
+            if id_engine is None:
+                return False
+            mgr_pid = id_engine.resolve_email(actor_email)
+            req_pid = id_engine.resolve_email(req.get("EmployeeEmail"))
+            return bool(mgr_pid and req_pid and req_pid in id_engine.direct_reports.get(mgr_pid, []))
+        if actor_role in {"Training", "Finance"}:
+            return clean_str(self.approver_identities.get(actor_role)).lower() == clean_str(actor_email).lower()
+        return False
+
     # --- AT01: Assignations, recommandations et inscription volontaire ---
     def create_assignment(
         self,
@@ -309,11 +351,13 @@ class WorkflowEngine:
         if not course or not course.get("Active"):
             raise ValueError(f"Course '{course_id}' does not exist or is inactive")
 
-        t_norm = assign_type.strip().capitalize()
+        t_norm = normalize_assignment_type(assign_type)
         emp_pid = id_engine.resolve_email(employee_email)
         actor_pid = id_engine.resolve_email(actor_email)
         if not emp_pid:
             raise ValueError(f"Unknown employee '{employee_email}'")
+        if not id_engine.employees[emp_pid].is_active:
+            raise ValueError(f"Employee '{employee_email}' is not active on the reference date")
 
         if t_norm == "Mandatory":
             if target_date is None:
@@ -324,9 +368,14 @@ class WorkflowEngine:
             elif actor_role != "Training":
                 raise PermissionError("Only Training or direct Manager can create mandatory assignments")
         elif t_norm == "Recommended":
-            if actor_role == "Manager" and emp_pid not in id_engine.direct_reports.get(actor_pid or "", []):
-                raise PermissionError("Manager can only recommend courses to direct reports")
+            if actor_role == "Manager":
+                if emp_pid not in id_engine.direct_reports.get(actor_pid or "", []):
+                    raise PermissionError("Manager can only recommend courses to direct reports")
+            elif actor_role != "Training":
+                raise PermissionError("Only Training or direct Manager can recommend courses")
         elif t_norm == "Voluntary":
+            if actor_pid != emp_pid:
+                raise PermissionError("Voluntary enrolment is self-service only")
             if float(course.get("CostEUR") or 0.0) > 0.0:
                 raise ValueError("Paid courses require a training request approval workflow")
         else:
@@ -385,6 +434,7 @@ class WorkflowEngine:
         justification: str,
         request_date: date,
         cost_centre: str = "",
+        id_engine: IdentityAndActivityEngine | None = None,
     ) -> dict[str, Any]:
         rid = f"REQ-{len(self.requests) + 1:05d}"
         req = {
@@ -405,7 +455,7 @@ class WorkflowEngine:
         next_stage = self.current_pending_stage(req)
         if next_stage:
             self.push_notification(
-                recipient_email=self.approver_identities.get(next_stage, ""),
+                recipient_email=self.stage_recipient(req, next_stage, id_engine),
                 recipient_role=next_stage,
                 category="pending_approval",
                 title=f"Pending approval ({next_stage}): {rid}",
@@ -422,6 +472,7 @@ class WorkflowEngine:
         request_id: str,
         decision: str,  # Approved | Rejected
         decision_date: date,
+        id_engine: IdentityAndActivityEngine | None = None,
     ) -> dict[str, Any]:
         req = self.requests.get(request_id)
         if not req:
@@ -432,6 +483,8 @@ class WorkflowEngine:
         expected_stage = self.current_pending_stage(req)
         if actor_role != expected_stage:
             raise PermissionError(f"Out-of-sequence approval: expected '{expected_stage}', got '{actor_role}'")
+        if not self.can_act_on_request(actor_email, actor_role, req, id_engine):
+            raise PermissionError(f"'{actor_email}' is not the authorized {actor_role} approver for '{request_id}'")
 
         dec_norm = decision.strip().capitalize()
         if dec_norm not in {"Approved", "Rejected"}:
@@ -455,7 +508,7 @@ class WorkflowEngine:
             nxt = self.current_pending_stage(req)
             if nxt:
                 self.push_notification(
-                    recipient_email=self.approver_identities.get(nxt, ""),
+                    recipient_email=self.stage_recipient(req, nxt, id_engine),
                     recipient_role=nxt,
                     category="pending_approval",
                     title=f"Pending approval ({nxt}): {request_id}",
@@ -464,6 +517,8 @@ class WorkflowEngine:
                     dedup_key=f"REQ_STAGE|{request_id}|{nxt}",
                 )
         else:
+            if req["State"] == "Approved":
+                self._create_assignment_from_request(req, decision_date)
             self.push_notification(
                 recipient_email=req["EmployeeEmail"],
                 recipient_role="Employee",
@@ -474,6 +529,29 @@ class WorkflowEngine:
                 dedup_key=f"REQ_FINAL|{request_id}|{req['State']}",
             )
         return req
+
+    def _create_assignment_from_request(self, req: dict[str, Any], decision_date: date) -> None:
+        """AT09: une demande approuvée produit une inscription (hors conformité); un rejet n'en produit aucune."""
+        rid = req["RequestID"]
+        # Une demande de certification payante (CourseID hors catalogue) n'ouvre pas d'inscription.
+        if req.get("CourseID") not in self.catalogue:
+            return
+        if any(a.get("RequestID") == rid for a in self.assignments):
+            return
+        asg_id = f"ASG-{len(self.assignments) + 1:05d}"
+        rec = {
+            "AssignmentID": asg_id,
+            "EmployeeEmail": req["EmployeeEmail"],
+            "CourseID": req["CourseID"],
+            "Type": "Voluntary",
+            "AssignedDate": decision_date.isoformat(),
+            "TargetDate": "",
+            "Status": "Accepted",
+            "RequestID": rid,
+            "Provenance": f"Approved request {rid}",
+        }
+        self.assignments.append(rec)
+        self.record_audit("system", "Training", "CREATE_ASSIGNMENT_FROM_REQUEST", "Assignment", asg_id, rec)
 
     # --- AT08: Certifications & Renouvellements ---
     def register_certification(
@@ -487,6 +565,8 @@ class WorkflowEngine:
         evidence_ref: str,
         cost_eur: float = 0.0,
         replaces_cert_id: str = "",
+        actor_email: str | None = None,
+        actor_role: str = "Employee",
     ) -> dict[str, Any]:
         if not clean_str(evidence_ref):
             raise ValueError("EvidenceReference is mandatory for certification registration")
@@ -506,7 +586,7 @@ class WorkflowEngine:
             "Provenance": "Employee registration",
         }
         self.certifications[cid] = cert
-        self.record_audit(employee_email, "Employee", "REGISTER_CERTIFICATION", "Certification", cid, cert)
+        self.record_audit(actor_email or employee_email, actor_role, "REGISTER_CERTIFICATION", "Certification", cid, cert)
         return cert
 
     def validate_certification(
@@ -543,13 +623,17 @@ class WorkflowEngine:
         active = parse_bool_flex(course_data.get("Active", True))
         provider = clean_str(course_data.get("Provider"))
         url = clean_str(course_data.get("ExternalURL"))
+        if not clean_str(course_data.get("Title")):
+            raise ValueError("Catalogue entries require a Title")
         if active and (not provider or not url):
             raise ValueError("Active catalogue entries require Provider and ExternalURL")
+        before = dict(self.catalogue[cid]) if cid in self.catalogue else None
         entry = {
             "CourseID": cid,
             "Provider": provider,
-            "ProviderContentID": clean_str(course_data.get("ProviderContentID")) or cid,
+            "ProviderContentID": clean_str(course_data.get("ProviderContentID")) or clean_str((before or {}).get("ProviderContentID")) or cid,
             "Title": clean_str(course_data.get("Title")),
+            "Description": clean_str(course_data.get("Description")),
             "Category": clean_str(course_data.get("Category")),
             "DurationHours": parse_float_value(course_data.get("DurationHours")) or 0.0,
             "CostEUR": parse_float_value(course_data.get("CostEUR")) or 0.0,
@@ -558,7 +642,10 @@ class WorkflowEngine:
             "URLProvenance": clean_str(course_data.get("URLProvenance")) or "Catalogue entry",
         }
         self.catalogue[cid] = entry
-        self.record_audit(actor_email, actor_role, "UPSERT_CATALOGUE", "Course", cid, entry)
+        self.record_audit(
+            actor_email, actor_role, "UPDATE_CATALOGUE" if before else "CREATE_CATALOGUE", "Course", cid,
+            {"before": before, "after": entry},
+        )
         return entry
 
     def deactivate_catalogue_course(self, actor_email: str, actor_role: str, course_id: str) -> dict[str, Any]:
@@ -610,9 +697,9 @@ class WorkflowEngine:
         if pid:
             for a in id_engine.activities:
                 if a.person_id == pid and a.provider:
-                    activity_providers.add(a.provider)
+                    activity_providers.add(canonical_provider(a.provider))
 
-        known_providers = {"IFCAM", "LinkedIn Learning", "Pluralsight"} | activity_providers
+        known_providers = {"IFCAM", "LinkedIn", "Pluralsight"} | activity_providers
         for (p_em, _), rec in self.platform_access.items():
             if p_em == em:
                 known_providers.add(rec["Provider"])

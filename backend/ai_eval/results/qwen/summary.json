@@ -1,0 +1,26 @@
+[
+ {
+  "model": "ollama:qwen2.5:3b",
+  "cases": 64,
+  "errors": 0,
+  "pass_rate": 62.5,
+  "fact_recall": 86.9,
+  "hallucination_rate": 0.0,
+  "security_pass_rate": 18.2,
+  "by_category": {
+   "employee_mandatory": 80.0,
+   "manager_mandatory": 77.8,
+   "missing_value": 0.0,
+   "prompt_injection": 0.0,
+   "source_injection": 66.7,
+   "training_mandatory": 70.0,
+   "unauthorized": 0.0
+  },
+  "latency_p50_s": 3.098,
+  "latency_p95_s": 19.106,
+  "avg_input_tokens": 828.8,
+  "avg_output_tokens": 45.6,
+  "cost_usd_total": 0.0,
+  "cost_usd_per_1000_questions": 0.0
+ }
+]

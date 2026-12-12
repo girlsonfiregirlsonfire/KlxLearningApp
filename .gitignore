@@ -1,0 +1,23 @@
+# Environnements Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Dépendances et builds frontend (réinstaller avec `npm install`)
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Secrets et configuration locale
+.env
+.env.*
+!.env.example
+
+# Fichiers temporaires
+backend/ai_eval/_tmp_outputs/
+*.log
+!backend/ai_eval/results/*.log
+.DS_Store
+.vscode/
+.idea/

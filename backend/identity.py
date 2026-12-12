@@ -7,8 +7,22 @@ from typing import Any
 
 import pandas as pd
 
-from ifcam_sync import canonicalize_bu, clean_str, is_active_on_ref_date, resolve_category
+from ifcam_sync import canonicalize_bu, clean_record, clean_str, first_non_empty, is_active_on_ref_date, resolve_category
 from loader import parse_bool_flex, parse_date_flex, parse_json_cell
+
+
+_PROVIDER_ALIASES = {
+    "ifcam": "IFCAM",
+    "linkedin": "LinkedIn",
+    "linkedin learning": "LinkedIn",
+    "pluralsight": "Pluralsight",
+}
+
+
+def canonical_provider(raw: Any) -> str:
+    """Nom de fournisseur unique pour catalogue, activités et accès (le catalogue utilise 'LinkedIn')."""
+    s = clean_str(raw)
+    return _PROVIDER_ALIASES.get(s.lower(), s)
 
 
 def parse_hours_value(val: Any) -> float | None:
@@ -129,6 +143,7 @@ class IdentityAndActivityEngine:
         self.ext_id_to_person_id.clear()
         self.code_to_person_id.clear()
         self.direct_reports.clear()
+        self.diagnostics = []
 
         supported_bus: set[str] = set()
         if not df_structures.empty:
@@ -152,7 +167,7 @@ class IdentityAndActivityEngine:
         email_lookup: dict[str, dict[str, Any]] = {}
         if not df_hr.empty:
             for idx, r in df_hr.iterrows():
-                d = {k: (clean_str(v) if isinstance(v, str) else v) for k, v in dict(r).items()}
+                d = clean_record(r)
                 d["_pid"] = f"P{idx + 1:05d}"
                 raw_people.append(d)
                 for ecol in ("Email K Lx", "Email", "Client Email"):
@@ -174,13 +189,16 @@ class IdentityAndActivityEngine:
                 scenario = clean_str(mv.get("Scenario"))
                 em_before = clean_str(mv.get("EmployeeEmailBefore")).lower()
                 ext_before = clean_str(mv.get("EmployeeExternalIDBefore"))
-                after_json = parse_json_cell(mv.get("AfterJSON"), "Employee_Movements.csv", mv_id, self.diagnostics)
+                after_json = clean_record(
+                    parse_json_cell(mv.get("AfterJSON"), "Employee_Movements.csv", mv_id, self.diagnostics)
+                )
 
                 if scenario == "New Joiner":
                     np_row = dict(after_json)
                     np_row["_pid"] = f"P_MOV_{mv_id}"
-                    code_seed = clean_str(np_row.get("Internal KLx") or np_row.get("External KLx") or mv_id)
-                    np_row["_ext_override"] = f"NEW-{code_seed}"
+                    code_seed = first_non_empty(np_row, "Internal KLx", "External KLx")
+                    if code_seed:
+                        np_row["_ext_override"] = f"NEW-{code_seed}"
                     raw_people.append(np_row)
                     for ecol in ("Email K Lx", "Email", "Client Email"):
                         em = clean_str(np_row.get(ecol)).lower()
@@ -193,6 +211,12 @@ class IdentityAndActivityEngine:
                         target["_ext_override"] = ext_before
                     for k, v in after_json.items():
                         target[k] = v
+                else:
+                    self.diagnostics.append({
+                        "level": "warning",
+                        "movement_id": mv_id,
+                        "message": f"Movement {mv_id} ({scenario}) could not match HR person '{em_before}'",
+                    })
 
         # Historique contractuel -> relie les anciens emails via PersonReference sans augmenter l'effectif
         person_ref_to_pid: dict[str, str] = {}
@@ -233,7 +257,7 @@ class IdentityAndActivityEngine:
                 if em:
                     emails.add(em)
 
-            primary_email = clean_str(d.get("Email K Lx") or d.get("Email") or d.get("Client Email")).lower()
+            primary_email = first_non_empty(d, "Email K Lx", "Email", "Client Email").lower()
             ext_id = clean_str(d.get("_ext_override"))
             if not ext_id and primary_email in ifcam_by_mail:
                 ext_id = clean_str(ifcam_by_mail[primary_email].get("ExternalId"))
@@ -365,7 +389,7 @@ class IdentityAndActivityEngine:
         if not df_catalogue.empty:
             for _, cr in df_catalogue.iterrows():
                 cid = clean_str(cr.get("CourseID"))
-                prov = clean_str(cr.get("Provider")).lower()
+                prov = canonical_provider(cr.get("Provider")).lower()
                 pcid = clean_str(cr.get("ProviderContentID"))
                 if cid and prov and pcid:
                     prov_content_to_course[(prov, pcid)] = cid
@@ -472,10 +496,10 @@ class IdentityAndActivityEngine:
                         "message": f"Unmatched/ambiguous LinkedIn learner: email={email}",
                     })
 
-                mapped_course_id = prov_content_to_course.get(("linkedin learning", content_id), content_id)
+                mapped_course_id = prov_content_to_course.get(("linkedin", content_id), content_id)
                 self.activities.append(NormalizedActivity(
                     activity_uid=dedup_key,
-                    provider="LinkedIn Learning",
+                    provider="LinkedIn",
                     source_file="LinkedIn_LearnerDetail_30Sep2026-31Oct2026.csv",
                     source_row=row_num,
                     person_id=pid,
@@ -574,7 +598,7 @@ class IdentityAndActivityEngine:
                 row_num = idx + 2
                 act_id = clean_str(r.get("ActivityID")) or f"SUPP_{row_num}"
                 email = clean_str(r.get("EmployeeEmail")).lower()
-                prov = clean_str(r.get("Provider")) or "Supplementary"
+                prov = canonical_provider(r.get("Provider")) or "Supplementary"
                 pcid = clean_str(r.get("ProviderContentID"))
                 cid = clean_str(r.get("CourseID")) or prov_content_to_course.get((prov.lower(), pcid), pcid)
                 prog = parse_float_value(r.get("ProgressPercent"))

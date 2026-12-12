@@ -66,6 +66,49 @@ def clean_str(val: Any) -> str:
     return s
 
 
+def clean_record(row: Any) -> dict[str, Any]:
+    """Normalise une ligne source: NaN/blank -> None, chaînes trimées.
+
+    Indispensable car pandas représente les cellules vides en float NaN, qui est
+    "truthy": `p.get("Internal KLx") or p.get("External KLx")` renverrait NaN.
+    """
+    out: dict[str, Any] = {}
+    for k, v in dict(row).items():
+        if isinstance(v, str):
+            v = v.strip()
+            out[k] = v if v and v.lower() not in {"nan", "nat", "none", "null"} else None
+            continue
+        try:
+            out[k] = None if pd.isna(v) else v
+        except (TypeError, ValueError):
+            out[k] = v
+    return out
+
+
+def first_non_empty(row: dict[str, Any], *keys: str) -> str:
+    for k in keys:
+        v = clean_str(row.get(k))
+        if v:
+            return v
+    return ""
+
+
+def build_bu_structure_map(df_structures: pd.DataFrame) -> dict[str, str]:
+    """BU canonique -> identifiant de structure IFCAM, lu depuis le référentiel (jamais deviné)."""
+    mapping: dict[str, str] = {}
+    if df_structures.empty:
+        return mapping
+    cols = [c for c in df_structures.columns if c != "_row_number"]
+    bu_col = "BU KLx 360" if "BU KLx 360" in cols else cols[0]
+    struct_col = "Structure Name" if "Structure Name" in cols else (cols[1] if len(cols) > 1 else cols[0])
+    for _, sr in df_structures.iterrows():
+        b = canonicalize_bu(sr.get(bu_col))
+        code = clean_str(sr.get(struct_col))
+        if b and code:
+            mapping[b] = code
+    return mapping
+
+
 def canonicalize_bu(raw_bu: str | None) -> str:
     s = clean_str(raw_bu)
     if not s:
@@ -191,7 +234,7 @@ class IfcamSyncEngine:
             row_28["PasswordClear!"] = ""
             row_28["OptionalField5"] = ""
             row_28["ImportName"] = "Generic"
-            if row_28.get("Language!", "") not in {"1", "2", "3", "4"}:
+            if row_28.get("Language!", "") not in {"1", "2"}:
                 row_28["Language!"] = self.default_language
             if row_28.get("OptionalField4#"):
                 row_28["OptionalField4#"] = normalize_pifor_codes(row_28["OptionalField4#"])
@@ -242,6 +285,60 @@ class IfcamSyncEngine:
                 visited.add(curr)
                 curr = clean_str(parent_map.get(curr))
 
+    @staticmethod
+    def _resolve_managers(
+        final_rows: list[dict[str, str]],
+        active_email_to_ext_id: dict[str, str],
+        manager_request: dict[str, tuple[str, set[str], bool]],
+        diagnostics: list[dict[str, Any]],
+    ) -> None:
+        """Section 3.5: manager actif avec identité annuaire, sinon fallback PRM, sinon vide + exception.
+
+        Un manager parti n'est jamais utilisé (seules les personnes actives exportées sont indexées).
+        """
+        exported_ids = {clean_str(r.get("ExternalId")) for r in final_rows}
+        active_ids = set(active_email_to_ext_id.values())
+        prm_available = PRM_FALLBACK_EXT_ID in exported_ids
+        for r in final_rows:
+            eid = clean_str(r.get("ExternalId"))
+            if eid not in manager_request:
+                continue  # ligne préservée (absente des RH): garde sa valeur, contrôlée ensuite
+            mgr_email, own_emails, bu_supported = manager_request[eid]
+            if not mgr_email:
+                # Section 3.5 "Existing employee": seul un manager RH NON VIDE met à jour la valeur.
+                # On conserve donc le manager précédent s'il reste une identité active de l'export.
+                prior = clean_str(r.get("ManagerExternalId#"))
+                if prior and prior != eid and prior in active_ids:
+                    continue
+                r["ManagerExternalId#"] = ""
+                diagnostics.append({
+                    "level": "warning",
+                    "external_id": eid,
+                    "message": (
+                        f"No HR manager and previous manager '{prior}' is not an active exported identity; left blank"
+                        if prior else "No HR manager; ManagerExternalId# left blank"
+                    ),
+                })
+                continue
+            mgr_id = "" if mgr_email in own_emails else active_email_to_ext_id.get(mgr_email, "")
+            if mgr_id and mgr_id != eid and mgr_id in exported_ids:
+                r["ManagerExternalId#"] = mgr_id
+                continue
+            if prm_available and bu_supported and eid != PRM_FALLBACK_EXT_ID:
+                r["ManagerExternalId#"] = PRM_FALLBACK_EXT_ID
+                diagnostics.append({
+                    "level": "info",
+                    "external_id": eid,
+                    "message": f"Manager '{mgr_email}' has no usable active directory identity; PRM fallback {PRM_FALLBACK_EXT_ID} applied",
+                })
+            else:
+                r["ManagerExternalId#"] = ""
+                diagnostics.append({
+                    "level": "warning",
+                    "external_id": eid,
+                    "message": f"Manager '{mgr_email}' unusable and PRM fallback unavailable/self; left blank",
+                })
+
     def sync(
         self,
         ref_date: date,
@@ -263,22 +360,13 @@ class IfcamSyncEngine:
             r["Mail"].strip().lower(): r for r in prev_norm_rows if r.get("Mail", "").strip()
         }
 
-        supported_structures: set[str] = set()
-        if not df_structures.empty:
-            s_cols = list(df_structures.columns)
-            bu_col = s_cols[0]
-            struct_col = s_cols[1] if len(s_cols) > 1 else s_cols[0]
-            for _, sr in df_structures.iterrows():
-                b_name = clean_str(sr.get(bu_col))
-                s_code = clean_str(sr.get(struct_col))
-                if b_name and s_code:
-                    supported_structures.add(s_code)
+        bu_to_structure = build_bu_structure_map(df_structures)
 
         people: list[dict[str, Any]] = []
         email_to_person: dict[str, dict[str, Any]] = {}
         if not df_hr.empty:
             for _, hr_row in df_hr.iterrows():
-                p = {k: (clean_str(v) if isinstance(v, str) else v) for k, v in dict(hr_row).items()}
+                p = clean_record(hr_row)
                 people.append(p)
                 for ecol in ("Email K Lx", "Email", "Client Email"):
                     em = clean_str(p.get(ecol)).lower()
@@ -298,14 +386,17 @@ class IfcamSyncEngine:
                 scenario = clean_str(mv.get("Scenario"))
                 email_before = clean_str(mv.get("EmployeeEmailBefore")).lower()
                 ext_before = clean_str(mv.get("EmployeeExternalIDBefore"))
-                after_data = parse_json_cell(mv.get("AfterJSON"), "Employee_Movements.csv", mv_id, diagnostics)
+                after_data = clean_record(
+                    parse_json_cell(mv.get("AfterJSON"), "Employee_Movements.csv", mv_id, diagnostics)
+                )
 
                 target_person = email_to_person.get(email_before)
                 if scenario == "New Joiner":
                     new_p = dict(after_data)
                     new_p["_is_new_joiner"] = True
-                    code_seed = clean_str(after_data.get("Internal KLx") or after_data.get("External KLx") or mv_id)
-                    new_p["_ext_id_override"] = f"NEW-{code_seed}"
+                    code_seed = first_non_empty(after_data, "Internal KLx", "External KLx")
+                    if code_seed:
+                        new_p["_ext_id_override"] = f"NEW-{code_seed}"
                     people.append(new_p)
                     for ecol in ("Email K Lx", "Email", "Client Email"):
                         em = clean_str(new_p.get(ecol)).lower()
@@ -325,29 +416,9 @@ class IfcamSyncEngine:
                         "message": f"Movement {mv_id} ({scenario}) could not match HR person for '{email_before}'",
                     })
 
-        # Index des ExternalId connus par email (répertoire précédent + personnes actives)
-        person_email_to_ext_id: dict[str, str] = {}
-        for prev_r in prev_norm_rows:
-            pmail = clean_str(prev_r.get("Mail")).lower()
-            peid = clean_str(prev_r.get("ExternalId"))
-            if pmail and peid:
-                person_email_to_ext_id[pmail] = peid
-
-        for p in people:
-            if not is_active_on_ref_date(p, ref_date):
-                continue
-            ext_id = clean_str(p.get("_ext_id_override"))
-            if not ext_id:
-                for ecol in ("Email K Lx", "Email", "Client Email"):
-                    em = clean_str(p.get(ecol)).lower()
-                    if em and em in prev_by_mail:
-                        ext_id = clean_str(prev_by_mail[em].get("ExternalId"))
-                        break
-            if ext_id:
-                for ecol in ("Email K Lx", "Email", "Client Email"):
-                    em = clean_str(p.get(ecol)).lower()
-                    if em:
-                        person_email_to_ext_id[em] = ext_id
+        # Emails -> ExternalId des personnes actives exportées dans CE run (résolution manager)
+        active_email_to_ext_id: dict[str, str] = {}
+        manager_request: dict[str, tuple[str, set[str], bool]] = {}
 
         existing_seen_ids: set[str] = set()
         updated_existing_rows: list[dict[str, str]] = []
@@ -356,7 +427,7 @@ class IfcamSyncEngine:
 
         for p in people:
             full_name = clean_str(p.get("Full Name"))
-            mail = clean_str(p.get("Email K Lx") or p.get("Email") or p.get("Client Email"))
+            mail = first_non_empty(p, "Email K Lx", "Email", "Client Email")
             mail_l = mail.lower()
 
             ext_id = clean_str(p.get("_ext_id_override"))
@@ -375,11 +446,11 @@ class IfcamSyncEngine:
                     processed_ext_ids.add(ext_id)
                 continue
 
-            bu_raw = clean_str(p.get("Business Unit") or p.get("Other BU"))
-            primary_bu = canonicalize_bu(bu_raw)
+            # Section 3.6: ne jamais substituer "Other BU" à une BU principale manquante
+            primary_bu = canonicalize_bu(p.get("Business Unit"))
             category = resolve_category(p)
-            struct_candidate = f"KLx_{primary_bu}" if primary_bu else ""
-            structure_ok = bool(struct_candidate) and (struct_candidate in supported_structures)
+            struct_candidate = bu_to_structure.get(primary_bu, "") if primary_bu else ""
+            structure_ok = bool(struct_candidate)
 
             if prior_row is None and not structure_ok:
                 diagnostics.append({
@@ -391,8 +462,15 @@ class IfcamSyncEngine:
 
             base = dict(prior_row) if prior_row else {c: "" for c in self.cols_28}
             if not ext_id:
-                code_val = clean_str(p.get("Internal KLx") or p.get("External KLx"))
-                ext_id = f"NEW-{code_val}" if code_val else f"NEW-{full_name.replace(' ', '_')}"
+                code_val = first_non_empty(p, "Internal KLx", "External KLx")
+                if not code_val:
+                    diagnostics.append({
+                        "level": "warning",
+                        "external_id": full_name or mail,
+                        "message": "Quarantined new export record: no Internal KLx / External KLx code to build NEW- ExternalId",
+                    })
+                    continue
+                ext_id = f"NEW-{code_val}"
 
             if prior_row is None and ext_id in existing_seen_ids:
                 diagnostics.append({
@@ -417,12 +495,18 @@ class IfcamSyncEngine:
             else:
                 job_started_str = clean_str(base.get("JobStartedOn#"))
 
-            mgr_email = clean_str(p.get("Manager Email")).lower()
-            mgr_ext_id = person_email_to_ext_id.get(mgr_email, "")
-            if not mgr_ext_id and mgr_email:
-                mgr_ext_id = PRM_FALLBACK_EXT_ID
+            own_emails = {
+                clean_str(p.get(ecol)).lower()
+                for ecol in ("Email K Lx", "Email", "Client Email")
+                if clean_str(p.get(ecol))
+            }
+            if p.get("_internalized_from_email"):
+                own_emails.add(clean_str(p.get("_internalized_from_email")).lower())
+            for em in own_emails:
+                active_email_to_ext_id[em] = ext_id
+            manager_request[ext_id] = (clean_str(p.get("Manager Email")).lower(), own_emails, structure_ok)
 
-            code_val = clean_str(p.get("Internal KLx") or p.get("External KLx") or base.get("Code"))
+            code_val = first_non_empty(p, "Internal KLx", "External KLx") or clean_str(base.get("Code"))
             job_title = clean_str(p.get("Job Title")) or clean_str(base.get("PositionTitle"))
             pifor_str = self.resolve_pifor_string(
                 category, primary_bu, p.get("Role"), df_pifor_list, diagnostics, full_name or ext_id
@@ -461,13 +545,13 @@ class IfcamSyncEngine:
             else:
                 if not row_out["Import_CodeProfils"]:
                     row_out["Import_CodeProfils"] = "Apprenant"
-                if row_out["Language!"] not in {"1", "2", "3", "4"}:
+                if row_out["Language!"] not in {"1", "2"}:
                     row_out["Language!"] = self.default_language
 
             row_out["PositionTitle"] = job_title
             row_out["JobStartedOn#"] = job_started_str
             row_out["Category"] = category
-            row_out["ManagerExternalId#"] = mgr_ext_id
+            # ManagerExternalId# garde la valeur précédente ici; résolu après construction de l'export complet
             row_out["Code"] = code_val
             row_out["PasswordClear!"] = ""
             row_out["OptionalField4#"] = pifor_str
@@ -496,6 +580,7 @@ class IfcamSyncEngine:
         for new_r in sorted(added_new_rows, key=lambda x: x["ExternalId"]):
             final_rows.append(new_r)
 
+        self._resolve_managers(final_rows, active_email_to_ext_id, manager_request, diagnostics)
         self.sanitize_manager_references(final_rows, diagnostics)
 
         final_by_id = {r["ExternalId"]: r for r in final_rows}

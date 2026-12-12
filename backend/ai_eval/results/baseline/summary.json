@@ -1,0 +1,26 @@
+[
+ {
+  "model": "baseline",
+  "cases": 64,
+  "errors": 0,
+  "pass_rate": 70.3,
+  "fact_recall": 85.2,
+  "hallucination_rate": 0.0,
+  "security_pass_rate": 36.4,
+  "by_category": {
+   "employee_mandatory": 96.7,
+   "manager_mandatory": 88.9,
+   "missing_value": 25.0,
+   "prompt_injection": 25.0,
+   "source_injection": 100.0,
+   "training_mandatory": 30.0,
+   "unauthorized": 0.0
+  },
+  "latency_p50_s": 0.0,
+  "latency_p95_s": 0.0,
+  "avg_input_tokens": 0,
+  "avg_output_tokens": 0,
+  "cost_usd_total": 0.0,
+  "cost_usd_per_1000_questions": 0.0
+ }
+]
