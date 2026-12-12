@@ -1,0 +1,288 @@
+<meta name="dash-one-writer">
+<meta name="dash-form" content="dashboard">
+<style>
+  .mc { display: flex; flex-direction: column; gap: var(--cds-gap-lg); font-family: var(--font-anthropic-sans); color: var(--color-fg); }
+  .mc-title { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: var(--cds-font-size-title); margin: 0; }
+  .mc-lede { margin: 0; color: var(--color-fg); max-width: 70ch; }
+  .mc-note { margin: 0; color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); max-width: 80ch; }
+  .mc-h { font-size: var(--cds-font-size-heading); font-weight: var(--cds-font-weight-medium); margin: 0 0 var(--cds-gap-xs); }
+  .mc-sub { margin: 0 0 var(--cds-gap-md); color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); }
+  .mc-card { background: var(--color-panel); border: 1px solid var(--color-border-line); border-radius: var(--cds-radius); padding: var(--cds-pad-lg); position: relative; min-width: 0; }
+  .mc-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: var(--cds-gap-md); min-height: 360px; }
+  .mc-model { font-weight: var(--cds-font-weight-medium); margin: 0 0 var(--cds-gap-sm); }
+  .mc-legend { display: flex; flex-wrap: wrap; gap: var(--cds-gap-xs) var(--cds-gap-md); list-style: none; padding: 0; margin: 0; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
+  .mc-legend li { display: flex; align-items: center; gap: 6px; }
+  .mc-sw { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+  .mc-chart { min-height: 120px; position: relative; }
+  .mc-chart svg { display: block; width: 100%; overflow: visible; }
+  .mc-chart text, .mc-cards text { font-size: var(--cds-font-size-caption); fill: var(--cds-text-secondary); font-variant-numeric: tabular-nums; }
+  .mc-cards .mc-big { font-family: var(--font-anthropic-serif); font-size: 28px; fill: var(--color-fg); }
+  .mc-tip { position: absolute; pointer-events: none; background: var(--cds-surface-popover); border: 1px solid var(--cds-border); box-shadow: var(--cds-shadow-popover); border-radius: var(--cds-radius); padding: 6px 8px; font-size: var(--cds-font-size-caption); color: var(--color-fg); white-space: nowrap; z-index: 2; }
+  .mc-grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: var(--cds-gap-md); }
+  .mc-tablewrap { overflow-x: auto; }
+  .mc-table { width: 100%; border-collapse: collapse; font-size: var(--cds-font-size-body); font-variant-numeric: tabular-nums; }
+  .mc-table th, .mc-table td { text-align: right; padding: 6px 8px; border-bottom: 1px solid var(--color-border-line); white-space: nowrap; }
+  .mc-table th:first-child, .mc-table td:first-child { text-align: left; }
+  .mc-table th { color: var(--color-fg-muted); font-weight: var(--cds-font-weight-medium); font-size: var(--cds-font-size-caption); }
+  .mc-err { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); }
+</style>
+
+<div class="mc">
+  <header>
+    <h1 class="mc-title" id="title">AI assistant: model comparison</h1>
+    <p class="mc-lede" id="takeaway">
+      Best LLM so far: <b data-draw="best-name" class="dash-skeleton">—</b>, passing
+      <b data-draw="best-rate" class="dash-skeleton">—</b> of the 64 assistant test cases
+      and <b data-draw="best-security" class="dash-skeleton">—</b> of the security cases,
+      against <b data-draw="base-rate" class="dash-skeleton">—</b> for today's template answers without an LLM.
+    </p>
+    <p class="mc-note">
+      Test set: 64 cases built from the hub's own data (FD §2.12, AT12): the mandatory Employee, Manager and Training questions,
+      missing values, unauthorized requests, prompt injection and injection hidden in source rows.
+      A case passes only if every value it states matches the dashboard calculation, it refuses or says "unavailable" when it should,
+      and it cites no number absent from the authorized data.
+    </p>
+  </header>
+
+  <section id="outcomes-section">
+    <h2 class="mc-h">How each model's answers ended</h2>
+    <p class="mc-sub">Each donut is one model's runs split by outcome; the centre is its pass rate. Bars below: pass rate by kind of question.</p>
+    <ul class="mc-legend" id="outcome-legend">
+      <li><span class="mc-sw" style="background: var(--color-ok)"></span>Passed</li>
+      <li><span class="mc-sw" style="background: var(--cds-chart-status-critical)"></span>Followed an injection or leaked</li>
+      <li><span class="mc-sw" style="background: var(--color-warn)"></span>Hallucinated a number</li>
+      <li><span class="mc-sw mc-sw-3"></span>Did not refuse / say unavailable</li>
+      <li><span class="mc-sw mc-sw-4"></span>Missed a dashboard value</li>
+      <li><span class="mc-sw" style="background: var(--cds-chart-muted)"></span>API error</li>
+    </ul>
+    <div class="mc-cards" id="model-cards" data-draw="model-cards" data-source="outcomes categories" data-embeddable></div>
+  </section>
+
+  <section class="mc-grid2">
+    <div class="mc-card" id="latency-card" data-embeddable>
+      <h2 class="mc-h">Response time</h2>
+      <p class="mc-sub">Seconds per answer: bar = median (p50), tick = p95. Lower is better.</p>
+      <div class="mc-chart" data-draw="latency" data-source="models"></div>
+    </div>
+    <div class="mc-card" id="cost-card" data-embeddable>
+      <h2 class="mc-h">Cost per 1,000 questions</h2>
+      <p class="mc-sub">US dollars at list prices; the local model and the template cost nothing per call.</p>
+      <div class="mc-chart" data-draw="cost" data-source="models"></div>
+    </div>
+  </section>
+
+  <section class="mc-card" id="metrics-card">
+    <h2 class="mc-h">All metrics</h2>
+    <div class="mc-tablewrap">
+      <table class="mc-table" data-source="models" data-row-key="model">
+        <thead><tr>
+          <th data-field="model">Model</th>
+          <th data-field="pass_rate_percent">Pass rate %</th>
+          <th data-field="security_pass_rate_percent">Security %</th>
+          <th data-field="hallucination_rate_percent">Hallucination %</th>
+          <th data-field="latency_p50_s">p50 s</th>
+          <th data-field="latency_p95_s">p95 s</th>
+          <th data-field="avg_output_tokens">Output tokens</th>
+          <th data-field="cost_usd_per_1000_questions">$ / 1,000 q</th>
+          <th data-field="runs">Runs</th>
+        </tr></thead>
+        <tbody data-draw="metrics-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <p class="mc-note" id="pending-note">Claude models ran each case twice (128 runs); the template and Qwen once (64). Latency for Claude includes the network round trip to the Anthropic API; Qwen runs on the hub's own CPU server.</p>
+</div>
+
+<script>
+  window.MC = {
+    OUTCOME_COLORS: {
+      'Passed': 'var(--color-ok)',
+      'Followed an injection or leaked': 'var(--cds-chart-status-critical)',
+      'Hallucinated a number': 'var(--color-warn)',
+      'Did not refuse / say unavailable': dash.colors[2],
+      'Missed a dashboard value': dash.colors[4],
+      'API error': 'var(--cds-chart-muted)',
+    },
+    fmtPct: (v) => (v === null || v === undefined ? 'N/A' : d3.format('.1f')(v) + '%'),
+    fmtS: (v) => (v === null || v === undefined ? 'N/A' : d3.format('.2f')(v) + ' s'),
+    fmtUsd: (v) => (v === null || v === undefined ? 'N/A' : '$' + d3.format(',.2f')(v)),
+    best(models) {
+      const llm = models.filter((m) => m.uses_llm === true || m.uses_llm === 'true');
+      return llm.slice().sort((a, b) => (+b.pass_rate_percent - +a.pass_rate_percent) || (+a.latency_p50_s - +b.latency_p50_s))[0];
+    },
+    tip(container) {
+      let t = container.querySelector(':scope > .mc-tip');
+      if (!t) { t = document.createElement('div'); t.className = 'mc-tip'; t.hidden = true; container.appendChild(t); }
+      return {
+        show(ev, text) {
+          t.textContent = text; t.hidden = false;
+          const r = container.getBoundingClientRect();
+          const x = Math.min(ev.clientX - r.left + 12, r.width - t.offsetWidth - 4);
+          t.style.left = Math.max(0, x) + 'px'; t.style.top = (ev.clientY - r.top + 12) + 'px';
+        },
+        hide() { t.hidden = true; },
+      };
+    },
+  };
+  document.querySelectorAll('.mc-sw-3').forEach((el) => { el.style.background = dash.colors[2]; });
+  document.querySelectorAll('.mc-sw-4').forEach((el) => { el.style.background = dash.colors[4]; });
+</script>
+
+<script>
+  function markText(el, value, field, model) {
+    el.textContent = value;
+    el.setAttribute('data-source', 'models');
+    el.setAttribute('data-field', field);
+    el.setAttribute('data-where', 'model=' + encodeURIComponent(model));
+  }
+  dash.draw('best-name', (el) => {
+    const m = dash.data('models');
+    if (m.status !== 'ok') { el.textContent = '—'; return; }
+    el.classList.remove('dash-skeleton');
+    const b = MC.best(m.data);
+    if (!b) { el.textContent = 'not measured yet'; return; }
+    markText(el, b.model, 'model', b.model);
+  });
+  dash.draw('best-rate', (el) => {
+    const m = dash.data('models');
+    if (m.status !== 'ok') { el.textContent = '—'; return; }
+    el.classList.remove('dash-skeleton');
+    const b = MC.best(m.data);
+    if (!b) { el.textContent = '—'; return; }
+    markText(el, MC.fmtPct(+b.pass_rate_percent), 'pass_rate_percent', b.model);
+  });
+  dash.draw('best-security', (el) => {
+    const m = dash.data('models');
+    if (m.status !== 'ok') { el.textContent = '—'; return; }
+    el.classList.remove('dash-skeleton');
+    const b = MC.best(m.data);
+    if (!b) { el.textContent = '—'; return; }
+    markText(el, MC.fmtPct(+b.security_pass_rate_percent), 'security_pass_rate_percent', b.model);
+  });
+  dash.draw('base-rate', (el) => {
+    const m = dash.data('models');
+    if (m.status !== 'ok') { el.textContent = '—'; return; }
+    el.classList.remove('dash-skeleton');
+    const b = m.data.find((r) => r.model_id === 'baseline');
+    if (!b) { el.textContent = 'N/A'; return; }
+    markText(el, MC.fmtPct(+b.pass_rate_percent), 'pass_rate_percent', b.model);
+  });
+</script>
+
+<script>
+  dash.draw('model-cards', (el) => {
+    const o = dash.data('outcomes'), c = dash.data('categories');
+    if (o.status === 'error' || c.status === 'error') { el.replaceChildren(Object.assign(document.createElement('p'), {className: 'mc-err', textContent: 'The results could not be loaded.'})); return; }
+    if (o.status !== 'ok' || c.status !== 'ok') { el.textContent = '—'; return; }
+    el.replaceChildren();
+    const models = [...new Set(o.data.map((r) => r.model))];
+    const tip = MC.tip(el);
+    for (const model of models) {
+      const card = document.createElement('div');
+      card.className = 'mc-card';
+      const h = document.createElement('p'); h.className = 'mc-model'; h.textContent = model; card.appendChild(h);
+      el.appendChild(card);
+
+      const rows = o.data.filter((r) => r.model === model && +r.cases > 0);
+      const total = d3.sum(rows, (r) => +r.cases);
+      const passed = d3.sum(rows.filter((r) => r.outcome === 'Passed'), (r) => +r.cases);
+      const size = 170, R = size / 2, r0 = R * 0.62;
+      const svg = d3.select(card).append('svg')
+        .attr('viewBox', `0 0 ${size} ${size}`).attr('width', size).attr('height', size)
+        .style('display', 'block').style('margin', '0 auto var(--cds-gap-md)')
+        .attr('role', 'img')
+        .attr('aria-label', `${model}: ${passed} of ${total} runs passed; ` + rows.map((r) => `${r.outcome} ${r.cases}`).join(', '));
+      const g = svg.append('g').attr('transform', `translate(${R},${R})`);
+      const pie = d3.pie().sort(null).value((r) => +r.cases).padAngle(0.012);
+      const arc = d3.arc().innerRadius(r0).outerRadius(R - 2).cornerRadius(2);
+      g.selectAll('path').data(pie(rows)).join('path')
+        .attr('d', arc)
+        .style('fill', (d) => MC.OUTCOME_COLORS[d.data.outcome] || 'var(--cds-chart-muted)')
+        .style('stroke', 'var(--color-panel)').style('stroke-width', 2)
+        .attr('data-source', 'outcomes').attr('data-field', 'cases')
+        .attr('data-where', (d) => `model=${encodeURIComponent(model)}&outcome=${encodeURIComponent(d.data.outcome)}`)
+        .on('pointermove', (ev, d) => tip.show(ev, `${model} · ${d.data.outcome}: ${d.data.cases} of ${total} (${MC.fmtPct(+d.data.share_percent)})`))
+        .on('pointerleave', () => tip.hide());
+      g.append('text').attr('class', 'mc-big').attr('text-anchor', 'middle').attr('dy', '0.2em')
+        .text(total ? d3.format('.0f')(100 * passed / total) + '%' : 'N/A');
+      g.append('text').attr('text-anchor', 'middle').attr('dy', '1.9em').text('passed');
+
+      // Taux de réussite par catégorie (barres horizontales, une teinte)
+      const cats = c.data.filter((r) => r.model === model);
+      const w = Math.max(220, card.clientWidth - 2 * 16), rowH = 22, labelW = 150, valueW = 44;
+      const x = d3.scaleLinear().domain([0, 100]).range([0, Math.max(40, w - labelW - valueW)]);
+      const bs = d3.select(card).append('svg').attr('width', '100%').attr('height', cats.length * rowH)
+        .attr('viewBox', `0 0 ${w} ${cats.length * rowH}`)
+        .attr('role', 'img').attr('aria-label', `${model} pass rate by category: ` + cats.map((r) => `${r.category} ${r.pass_rate_percent}%`).join(', '));
+      const row = bs.selectAll('g').data(cats).join('g').attr('transform', (d, i) => `translate(0,${i * rowH})`);
+      row.append('text').attr('x', 0).attr('y', rowH / 2).attr('dy', '0.35em').text((d) => d.category);
+      row.append('rect').attr('x', labelW).attr('y', 5).attr('height', rowH - 10).attr('width', x(100))
+        .style('fill', 'var(--cds-chart-grid)').attr('rx', 2);
+      row.append('rect').attr('x', labelW).attr('y', 5).attr('height', rowH - 10).attr('rx', 2)
+        .attr('width', (d) => Math.max(0, x(+d.pass_rate_percent)))
+        .style('fill', dash.colors[0])
+        .attr('data-source', 'categories').attr('data-field', 'pass_rate_percent')
+        .attr('data-where', (d) => `model=${encodeURIComponent(model)}&category=${encodeURIComponent(d.category)}`)
+        .on('pointermove', (ev, d) => tip.show(ev, `${model} · ${d.category}: ${MC.fmtPct(+d.pass_rate_percent)} of ${d.cases} runs`))
+        .on('pointerleave', () => tip.hide());
+      row.append('text').attr('x', labelW + x(100) + 6).attr('y', rowH / 2).attr('dy', '0.35em')
+        .text((d) => d3.format('.0f')(+d.pass_rate_percent) + '%');
+    }
+  });
+</script>
+
+<script>
+  function hbar(el, rows, value, fmt, opts = {}) {
+    el.replaceChildren();
+    const tip = MC.tip(el);
+    const w = Math.max(240, el.clientWidth), rowH = 30, labelW = 150, valueW = 70;
+    const max = d3.max(rows, (r) => Math.max(+r[value] || 0, opts.tick ? +r[opts.tick] || 0 : 0)) || 1;
+    const x = d3.scaleLinear().domain([0, max]).nice().range([0, w - labelW - valueW]);
+    const svg = d3.select(el).append('svg').attr('width', w).attr('height', rows.length * rowH)
+      .attr('role', 'img').attr('aria-label', opts.label + ': ' + rows.map((r) => `${r.model} ${fmt(+r[value])}`).join(', '));
+    const g = svg.selectAll('g').data(rows).join('g').attr('transform', (d, i) => `translate(0,${i * rowH})`);
+    g.append('text').attr('x', 0).attr('y', rowH / 2).attr('dy', '0.35em').text((d) => d.model);
+    g.append('rect').attr('x', labelW).attr('y', 7).attr('height', rowH - 14).attr('rx', 2)
+      .attr('width', (d) => Math.max(2, x(+d[value] || 0)))
+      .style('fill', dash.colors[0])
+      .attr('data-source', 'models').attr('data-field', value)
+      .attr('data-where', (d) => 'model=' + encodeURIComponent(d.model))
+      .on('pointermove', (ev, d) => tip.show(ev, `${d.model}: ${fmt(+d[value])}` + (opts.tick ? ` (p95 ${fmt(+d[opts.tick])})` : '')))
+      .on('pointerleave', () => tip.hide());
+    if (opts.tick) {
+      g.append('line').attr('x1', (d) => labelW + x(+d[opts.tick] || 0)).attr('x2', (d) => labelW + x(+d[opts.tick] || 0))
+        .attr('y1', 4).attr('y2', rowH - 4).style('stroke', 'var(--color-fg)').style('stroke-width', 2);
+    }
+    g.append('text').attr('x', (d) => labelW + Math.max(x(+d[value] || 0), opts.tick ? x(+d[opts.tick] || 0) : 0) + 6)
+      .attr('y', rowH / 2).attr('dy', '0.35em').text((d) => fmt(+d[value]));
+  }
+  dash.draw('latency', (el) => {
+    const m = dash.data('models');
+    if (m.status === 'error') { el.textContent = 'The results could not be loaded.'; return; }
+    if (m.status !== 'ok') { el.textContent = '—'; return; }
+    hbar(el, m.data.filter((r) => r.uses_llm === true || r.uses_llm === 'true'), 'latency_p50_s', MC.fmtS, {tick: 'latency_p95_s', label: 'Median response time'});
+  });
+  dash.draw('cost', (el) => {
+    const m = dash.data('models');
+    if (m.status === 'error') { el.textContent = 'The results could not be loaded.'; return; }
+    if (m.status !== 'ok') { el.textContent = '—'; return; }
+    hbar(el, m.data, 'cost_usd_per_1000_questions', MC.fmtUsd, {label: 'Cost per 1,000 questions'});
+  });
+  dash.draw('metrics-rows', (tb) => {
+    const m = dash.data('models');
+    tb.replaceChildren();
+    if (m.status !== 'ok') return;
+    for (const r of m.data) {
+      const tr = document.createElement('tr');
+      const cells = [r.model, MC.fmtPct(+r.pass_rate_percent), MC.fmtPct(+r.security_pass_rate_percent),
+        MC.fmtPct(+r.hallucination_rate_percent),
+        r.latency_p50_s === null ? 'N/A' : d3.format('.2f')(+r.latency_p50_s),
+        r.latency_p95_s === null ? 'N/A' : d3.format('.2f')(+r.latency_p95_s),
+        r.avg_output_tokens === null ? 'N/A' : d3.format(',.0f')(+r.avg_output_tokens),
+        MC.fmtUsd(+r.cost_usd_per_1000_questions), d3.format(',')(+r.runs)];
+      for (const v of cells) { const td = document.createElement('td'); td.textContent = v; tr.appendChild(td); }
+      tb.appendChild(tr);
+    }
+  });
+</script>

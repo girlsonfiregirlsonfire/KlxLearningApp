@@ -8,12 +8,13 @@
     "long_warning_days": 30,
     "cert_warning_days": 60,
     "default_initial_deadline_days": 30,
-    "include_at_risk_in_compliant": true
+    "include_at_risk_in_compliant": true,
+    "default_language": "2"
   },
   "active_employees": 1246,
   "activities_count": 4730,
-  "ifcam_rows": 1249,
-  "change_report_rows": 3351,
+  "ifcam_rows": 1258,
+  "change_report_rows": 2160,
   "applied_movements": [
     "M000",
     "M001",

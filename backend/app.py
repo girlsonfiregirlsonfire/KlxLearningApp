@@ -1,20 +1,27 @@
 from __future__ import annotations
 
 import csv
+import dataclasses
 import io
 import os
+import secrets
 from datetime import date
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse, StreamingResponse
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
 from ai_assistant import RoleAwareAiAssistant
 from compliance import BusinessRulesConfig, ComplianceAndKpiEngine
 from identity import IdentityAndActivityEngine
 from ifcam_sync import IfcamSyncEngine, clean_str, write_ifcam_outputs
+from persistence import StateStore
 from loader import load_csv_auto, load_excel_sheet, parse_date_flex, read_ifcam_spec_columns
 from snapshot import ApplicationState, SnapshotManager
 from workflows import WorkflowEngine
@@ -27,6 +34,74 @@ DEMO_SESSIONS: dict[str, str] = {
 }
 
 ALLOWED_ROLES = set(DEMO_SESSIONS.keys())
+
+# Section 3.9: chaque session a exactement UN rôle, et l'identité est celle de la session de démo.
+# Le client ne peut plus choisir son email (plus d'usurpation via ?email=...).
+# KLX_REQUIRE_TOKEN=1 désactive le mode "?role=" et impose le header X-Session-Token.
+REQUIRE_TOKEN = os.environ.get("KLX_REQUIRE_TOKEN", "0") == "1"
+
+
+@dataclass(frozen=True)
+class Session:
+    role: str
+    email: str
+
+
+_SESSIONS: dict[str, Session] = {}
+
+
+def current_session(
+    role: str | None = Query(None),
+    x_session_token: str | None = Header(None),
+) -> Session:
+    if x_session_token:
+        sess = _SESSIONS.get(x_session_token)
+        if sess is None:
+            raise HTTPException(status_code=401, detail="Invalid or expired session token")
+        return sess
+    if REQUIRE_TOKEN:
+        raise HTTPException(status_code=401, detail="Missing X-Session-Token header")
+    r = (role or "").strip()
+    if not r:
+        raise HTTPException(status_code=401, detail="Missing session: send X-Session-Token header or ?role=")
+    if r not in ALLOWED_ROLES:
+        raise HTTPException(status_code=403, detail=f"Invalid or unauthorized role '{role}'")
+    return Session(role=r, email=DEMO_SESSIONS[r])
+
+
+def require_role(session: Session, *roles: str) -> None:
+    if session.role not in roles:
+        raise HTTPException(status_code=403, detail=f"Role '{session.role}' is not allowed for this action")
+
+
+def _compute_summaries(st: ApplicationState) -> tuple[ComplianceAndKpiEngine, dict[str, Any]]:
+    """Un seul calcul de conformité partagé par dashboards, exports et IA (mêmes règles, même date)."""
+    raw = runtime._raw_cache or runtime._load_all_sources()
+    comp_engine = ComplianceAndKpiEngine(st.config)
+    summaries = comp_engine.evaluate_all(
+        st.identity,
+        raw["df_pifor_map"],
+        st.workflows.assignments,
+        list(st.workflows.certifications.values()),
+        raw["df_cat"],
+    )
+    return comp_engine, summaries
+
+
+def _scope_pids(st: ApplicationState, session: Session, summaries: dict[str, Any] | None = None) -> set[str]:
+    """Périmètre RBAC (section 2.15): Employee = soi, Manager = rapports directs, Training = tous."""
+    actor_pid = st.identity.resolve_email(session.email)
+    if session.role == "Employee":
+        return {actor_pid} if actor_pid else set()
+    if session.role == "Manager":
+        return set(st.identity.direct_reports.get(actor_pid or "", []))
+    if session.role == "Training":
+        return set(summaries.keys()) if summaries is not None else set(st.identity.employees.keys())
+    return set()
+
+
+def _iso(d: Any) -> str:
+    return d.isoformat() if d is not None and hasattr(d, "isoformat") else (d or "")
 
 
 def _resolve_paths() -> tuple[Path, Path, Path]:
@@ -42,6 +117,10 @@ def _resolve_paths() -> tuple[Path, Path, Path]:
         comp_dir = root
     out_dir = Path(os.environ.get("KLX_OUTPUT_DIR", root / "outputs"))
     return ref_dir, comp_dir, out_dir
+
+
+class SessionCreatePayload(BaseModel):
+    role: str
 
 
 class ConfigUpdatePayload(BaseModel):
@@ -63,6 +142,14 @@ class AssignmentCreatePayload(BaseModel):
     assign_type: str
     target_date: str | None = None
     assigned_date: str | None = None
+
+
+class BulkAssignmentPayload(BaseModel):
+    employee_emails: list[str] = []
+    bu: str | None = None
+    course_id: str
+    assign_type: str = "Mandatory"
+    target_date: str | None = None
 
 
 class AcceptRecPayload(BaseModel):
@@ -140,18 +227,13 @@ class CatalogueSuggestPayload(BaseModel):
 class HubRuntime:
     def __init__(self) -> None:
         self.ref_dir, self.comp_dir, self.out_dir = _resolve_paths()
+        project_root = Path(os.environ.get("KLX_PROJECT_ROOT", Path(__file__).resolve().parent.parent))
+        self.store = StateStore.from_env(project_root)
         self.snapshots = SnapshotManager()
         self.state: ApplicationState | None = None
         self.isolated_state: ApplicationState | None = None
         self._raw_cache: dict[str, Any] = {}
         self._diagnostics: list[dict[str, Any]] = []
-
-    def _validate_session(self, role: str, email: str | None = None) -> tuple[str, str]:
-        r_clean = clean_str(role)
-        if r_clean not in ALLOWED_ROLES:
-            raise HTTPException(status_code=403, detail=f"Invalid or unauthorized role '{role}'")
-        em_clean = clean_str(email).lower() or DEMO_SESSIONS[r_clean]
-        return r_clean, em_clean
 
     def _require_state(self, isolated: bool = False) -> ApplicationState:
         is_iso = isolated is True
@@ -257,7 +339,6 @@ class HubRuntime:
             df_movements=raw["df_mov"],
             df_structures=raw["df_struct"],
             ifcam_rows=sync_res.directory_rows,
-            applied_movement_ids=sync_res.applied_movement_ids,
         )
         id_engine.ingest_activities(
             df_ifcam=raw["df_ifcam"],
@@ -316,7 +397,6 @@ class HubRuntime:
             df_movements=raw["df_mov"],
             df_structures=raw["df_struct"],
             ifcam_rows=st.ifcam_directory,
-            applied_movement_ids=sync_res.applied_movement_ids,
         )
         st.identity.ingest_activities(
             df_ifcam=raw["df_ifcam"],
@@ -342,12 +422,55 @@ class HubRuntime:
 
 
 runtime = HubRuntime()
-app = FastAPI(title="KLX Learning Hub API", version="4.0")
 
 
-@app.on_event("startup")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    on_startup()
+    yield
+
+
+app = FastAPI(title="KLX Learning Hub API", version="4.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[o.strip() for o in os.environ.get(
+        "KLX_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",") if o.strip()],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
+)
+
+
 def on_startup() -> None:
-    runtime.initialize_baseline(write_files=True)
+    # 1. Baseline déterministe + snapshot restaurable (section 4.1), toujours recalculés depuis les datasets.
+    st = runtime.initialize_baseline(write_files=True)
+    # 2. Reprise du travail sauvegardé (config + workflows) par-dessus, sans toucher au snapshot baseline.
+    saved_cfg = runtime.store.load_into(st.workflows)
+    if saved_cfg is not None:
+        st.config = saved_cfg
+        runtime.recalculate_state(st)
+
+
+_MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_NOT_PERSISTED = {"/api/session", "/api/snapshot/isolate", "/api/snapshot/restore", "/api/ai/ask", "/api/catalogue/ai-suggest"}
+
+
+@app.middleware("http")
+async def persist_after_change(request: Request, call_next: Any) -> Any:
+    """Sauvegarde l'état réel après chaque modification réussie; la copie isolée n'est jamais persistée."""
+    response = await call_next(request)
+    if (
+        request.method in _MUTATING_METHODS
+        and response.status_code < 400
+        and request.url.path.startswith("/api/")
+        and request.url.path not in _NOT_PERSISTED
+        and request.query_params.get("isolated", "false").lower() not in {"true", "1"}
+        and runtime.state is not None
+    ):
+        runtime.store.save(runtime.state.config, runtime.state.workflows)
+    return response
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -418,31 +541,54 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "reference_date": st.config.reference_date.isoformat(),
         "has_baseline_snapshot": runtime.snapshots.has_baseline(),
+        "persisted_state": runtime.store.exists(),
         "active_employees": sum(1 for e in st.identity.employees.values() if e.is_active),
         "activities_count": len(st.identity.activities),
     }
 
 
+@app.post("/api/session")
+def create_session(payload: SessionCreatePayload) -> dict[str, Any]:
+    r = payload.role.strip()
+    if r not in ALLOWED_ROLES:
+        raise HTTPException(status_code=403, detail=f"Invalid role '{payload.role}'")
+    token = secrets.token_urlsafe(24)
+    _SESSIONS[token] = Session(role=r, email=DEMO_SESSIONS[r])
+    return {"token": token, "role": r, "email": DEMO_SESSIONS[r]}
+
+
+@app.delete("/api/session")
+def delete_session(x_session_token: str | None = Header(None)) -> dict[str, Any]:
+    _SESSIONS.pop(x_session_token or "", None)
+    return {"logged_out": True}
+
+
+@app.get("/api/session")
+def whoami(session: Session = Depends(current_session)) -> dict[str, Any]:
+    return {"role": session.role, "email": session.email}
+
+
 @app.post("/api/snapshot/isolate")
-def snapshot_isolate(role: str = Query("Training")) -> dict[str, Any]:
-    runtime._validate_session(role)
+def snapshot_isolate(session: Session = Depends(current_session)) -> dict[str, Any]:
+    require_role(session, "Training")
     runtime._require_state(isolated=False)
     runtime.isolated_state = runtime.snapshots.clone_for_isolated_test()
     return {"isolated": True, "reference_date": runtime.isolated_state.config.reference_date.isoformat()}
 
 
 @app.post("/api/snapshot/restore")
-def snapshot_restore(role: str = Query("Training")) -> dict[str, Any]:
-    runtime._validate_session(role)
+def snapshot_restore(session: Session = Depends(current_session)) -> dict[str, Any]:
+    require_role(session, "Training")
     runtime.isolated_state = None
+    runtime.store.clear()  # le travail sauvegardé est abandonné au profit du baseline initialisé
     runtime.state = runtime.snapshots.restore_baseline()
     runtime.initialize_baseline(write_files=True)
     return {"restored": True, "reference_date": runtime.state.config.reference_date.isoformat()}
 
 
 @app.get("/api/config")
-def get_config(role: str = Query("Training"), isolated: bool = Query(False)) -> dict[str, Any]:
-    runtime._validate_session(role)
+def get_config(session: Session = Depends(current_session), isolated: bool = Query(False)) -> dict[str, Any]:
+    # Lecture autorisée à toute session valide (date de référence affichée partout); écriture: Training seul.
     st = runtime._require_state(isolated=isolated)
     return st.config.to_dict()
 
@@ -450,43 +596,42 @@ def get_config(role: str = Query("Training"), isolated: bool = Query(False)) -> 
 @app.put("/api/config")
 def update_config(
     payload: ConfigUpdatePayload,
-    role: str = Query("Training"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
+    r, em = session.role, session.email
     if r != "Training":
         raise HTTPException(status_code=403, detail="Only Training can modify business rules")
     st = runtime._require_state(isolated=isolated)
     before = st.config.to_dict()
+    # Validation sur une copie: une valeur invalide ne laisse pas de règles à moitié appliquées.
+    cfg = dataclasses.replace(st.config)
 
-    if payload.reference_date:
-        dt = parse_date_flex(payload.reference_date)
-        if not dt:
-            raise HTTPException(status_code=400, detail="Invalid reference_date")
-        st.config.reference_date = dt
-    if payload.interval_start:
-        dt = parse_date_flex(payload.interval_start)
-        if not dt:
-            raise HTTPException(status_code=400, detail="Invalid interval_start")
-        st.config.interval_start = dt
-    if payload.interval_end:
-        dt = parse_date_flex(payload.interval_end)
-        if not dt:
-            raise HTTPException(status_code=400, detail="Invalid interval_end")
-        st.config.interval_end = dt
+    for field_name in ("reference_date", "interval_start", "interval_end"):
+        raw_val = getattr(payload, field_name)
+        if raw_val:
+            dt = parse_date_flex(raw_val)
+            if not dt:
+                raise HTTPException(status_code=400, detail=f"Invalid {field_name}")
+            setattr(cfg, field_name, dt)
     if payload.short_course_max_hours is not None:
-        st.config.short_course_max_hours = float(payload.short_course_max_hours)
-    if payload.short_warning_days is not None:
-        st.config.short_warning_days = int(payload.short_warning_days)
-    if payload.long_warning_days is not None:
-        st.config.long_warning_days = int(payload.long_warning_days)
-    if payload.cert_warning_days is not None:
-        st.config.cert_warning_days = int(payload.cert_warning_days)
-    if payload.default_initial_deadline_days is not None:
-        st.config.default_initial_deadline_days = int(payload.default_initial_deadline_days)
+        cfg.short_course_max_hours = float(payload.short_course_max_hours)
+    for field_name in ("short_warning_days", "long_warning_days", "cert_warning_days", "default_initial_deadline_days"):
+        val = getattr(payload, field_name)
+        if val is not None:
+            if int(val) < 0:
+                raise HTTPException(status_code=400, detail=f"{field_name} must be >= 0")
+            setattr(cfg, field_name, int(val))
     if payload.include_at_risk_in_compliant is not None:
-        st.config.include_at_risk_in_compliant = bool(payload.include_at_risk_in_compliant)
+        cfg.include_at_risk_in_compliant = bool(payload.include_at_risk_in_compliant)
+    if payload.default_language is not None:
+        lang = payload.default_language.strip()
+        if lang not in {"1", "2"}:
+            raise HTTPException(status_code=400, detail="default_language must be '1' or '2'")
+        cfg.default_language = lang
+    if cfg.interval_start > cfg.interval_end:
+        raise HTTPException(status_code=400, detail="interval_start must be on or before interval_end")
+    st.config = cfg
 
     runtime.recalculate_state(st)
     after = st.config.to_dict()
@@ -496,11 +641,10 @@ def update_config(
 
 @app.post("/api/config/reset")
 def reset_config(
-    role: str = Query("Training"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
+    r, em = session.role, session.email
     if r != "Training":
         raise HTTPException(status_code=403, detail="Only Training can reset business rules")
     st = runtime._require_state(isolated=isolated)
@@ -515,8 +659,8 @@ def reset_config(
 
 
 @app.get("/api/ifcam/summary")
-def ifcam_summary(role: str = Query("Training"), isolated: bool = Query(False)) -> dict[str, Any]:
-    r, _ = runtime._validate_session(role)
+def ifcam_summary(session: Session = Depends(current_session), isolated: bool = Query(False)) -> dict[str, Any]:
+    r = session.role
     if r != "Training":
         raise HTTPException(status_code=403, detail="Only Training can access IFCAM directory synchronization")
     st = runtime._require_state(isolated=isolated)
@@ -532,79 +676,109 @@ def ifcam_summary(role: str = Query("Training"), isolated: bool = Query(False)) 
     }
 
 
+@app.get("/api/ifcam/export/{kind}")
+def ifcam_export(kind: str, session: Session = Depends(current_session)) -> FileResponse:
+    """AT03/AT16: téléchargement du CSV 28 colonnes et du Change Report générés au baseline."""
+    require_role(session, "Training")
+    files = {"directory": "IFCAM_Generated_Directory.csv", "change-report": "IFCAM_Change_Report.csv"}
+    if kind not in files:
+        raise HTTPException(status_code=404, detail="Unknown IFCAM export")
+    path = runtime.out_dir / files[kind]
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="IFCAM output not generated yet")
+    return FileResponse(path, media_type="text/csv; charset=utf-8", filename=files[kind])
+
+
+@app.get("/api/diagnostics")
+def import_diagnostics(
+    session: Session = Depends(current_session),
+    isolated: bool = Query(False),
+    limit: int = Query(200, ge=1, le=5000),
+) -> dict[str, Any]:
+    """AT02/AT14: diagnostics d'import (identités non résolues, valeurs hors plage, etc.)."""
+    require_role(session, "Training")
+    st = runtime._require_state(isolated=isolated)
+    diags = list(st.identity.diagnostics)
+    by_type: dict[str, int] = {}
+    for d in diags:
+        k = f"{clean_str(d.get('level')) or 'info'} · {clean_str(d.get('file')) or 'identity'}"
+        by_type[k] = by_type.get(k, 0) + 1
+    return {"count": len(diags), "by_type": by_type, "items": diags[:limit]}
+
+
 @app.get("/api/kpis")
 def get_kpis(
-    role: str = Query("Training"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     bu: str | None = Query(None),
     provider_type: str | None = Query(None),
+    employee_email: str | None = Query(None),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
-    if r == "Finance":
+    if session.role == "Finance":
         raise HTTPException(status_code=403, detail="Finance role does not have access to executive learning KPIs")
     st = runtime._require_state(isolated=isolated)
-    raw = runtime._raw_cache or runtime._load_all_sources()
-    comp_engine = ComplianceAndKpiEngine(st.config)
-    summaries = comp_engine.evaluate_all(
-        st.identity,
-        raw["df_pifor_map"],
-        st.workflows.assignments,
-        list(st.workflows.certifications.values()),
-        raw["df_cat"],
-    )
+    comp_engine, summaries = _compute_summaries(st)
 
-    scope_pids: set[str] | None = None
-    if r == "Employee":
-        pid = st.identity.resolve_email(em)
-        scope_pids = {pid} if pid else set()
-    elif r == "Manager":
-        pid = st.identity.resolve_email(em)
-        scope_pids = set(st.identity.direct_reports.get(pid or "", []))
+    # Employee: toujours soi; Manager: rapports directs; Training: toute la société (None = pas de restriction).
+    scope_pids: set[str] | None = None if session.role == "Training" else _scope_pids(st, session)
+    if employee_email:
+        t_pid = st.identity.resolve_email(employee_email)
+        if not t_pid or (scope_pids is not None and t_pid not in scope_pids):
+            raise HTTPException(status_code=403, detail="Access denied to requested employee record")
+        scope_pids = {t_pid}
+
+    pt = (provider_type or "").strip().lower() or None
+    if pt not in {None, "internal", "external"}:
+        raise HTTPException(status_code=400, detail="provider_type must be 'internal' or 'external'")
 
     kpis = comp_engine.compute_kpis(
         st.identity,
         summaries,
         list(st.workflows.requests.values()),
-        bu_filter=bu,
-        provider_type_filter=provider_type,
+        bu_filter=bu or None,
+        provider_type_filter=pt,
         person_ids_scope=scope_pids,
     )
+    kpis["scope"] = {"role": session.role, "bu": bu or None, "provider_type": pt, "employee_email": employee_email}
     return kpis
+
+
+def _person_row(st: ApplicationState, s: Any) -> dict[str, Any]:
+    emp = st.identity.employees.get(s.person_id)
+    return {
+        "person_id": s.person_id,
+        "full_name": s.full_name,
+        "email": s.email,
+        "primary_bu": s.primary_bu,
+        "job_title": emp.job_title if emp else "",
+        "status": s.status,
+        "obligations_total": s.obligations_total,
+        "obligations_compliant": s.obligations_compliant,
+        "obligations_at_risk": s.obligations_at_risk,
+        "obligations_non_compliant": s.obligations_non_compliant,
+        "next_deadline": min(
+            (_iso(o.target_date) for o in s.obligations
+             if o.target_date is not None and o.training_status != "Completed"
+             and o.target_date >= st.config.reference_date),
+            default="",
+        ),
+    }
 
 
 @app.get("/api/people")
 def list_people(
-    role: str = Query("Training"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     target_email: str | None = Query(None),
     bu: str | None = Query(None),
+    status: str | None = Query(None),
+    q: str | None = Query(None),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
-    if r == "Finance":
+    if session.role == "Finance":
         raise HTTPException(status_code=403, detail="Finance role cannot view employee learning profiles")
     st = runtime._require_state(isolated=isolated)
-    raw = runtime._raw_cache or runtime._load_all_sources()
-    comp_engine = ComplianceAndKpiEngine(st.config)
-    summaries = comp_engine.evaluate_all(
-        st.identity,
-        raw["df_pifor_map"],
-        st.workflows.assignments,
-        list(st.workflows.certifications.values()),
-        raw["df_cat"],
-    )
-
-    actor_pid = st.identity.resolve_email(em)
-    allowed_pids: set[str] = set()
-    if r == "Employee":
-        if actor_pid:
-            allowed_pids.add(actor_pid)
-    elif r == "Manager":
-        if actor_pid:
-            allowed_pids.update(st.identity.direct_reports.get(actor_pid, []))
-    elif r == "Training":
-        allowed_pids = set(summaries.keys())
+    _, summaries = _compute_summaries(st)
+    allowed_pids = _scope_pids(st, session, summaries)
 
     if target_email:
         t_pid = st.identity.resolve_email(target_email)
@@ -612,6 +786,7 @@ def list_people(
             raise HTTPException(status_code=403, detail="Access denied to requested employee record")
         allowed_pids = {t_pid}
 
+    ql = (q or "").strip().lower()
     items: list[dict[str, Any]] = []
     for pid in sorted(allowed_pids):
         s = summaries.get(pid)
@@ -619,35 +794,101 @@ def list_people(
             continue
         if bu and s.primary_bu != bu:
             continue
-        p_em = s.email
-        items.append({
-            "person_id": pid,
-            "full_name": s.full_name,
-            "email": p_em,
-            "primary_bu": s.primary_bu,
-            "status": s.status,
-            "obligations_total": s.obligations_total,
-            "obligations_compliant": s.obligations_compliant,
-            "obligations_at_risk": s.obligations_at_risk,
-            "obligations_non_compliant": s.obligations_non_compliant,
-            "platform_access": st.workflows.get_employee_platform_access(p_em, st.identity),
-            "assignments": [a for a in st.workflows.assignments if a["EmployeeEmail"] == p_em],
-        })
+        if status and s.status != status:
+            continue
+        if ql and ql not in f"{s.full_name} {s.email} {pid}".lower():
+            continue
+        items.append(_person_row(st, s))
     return {"count": len(items), "items": items}
+
+
+@app.get("/api/people/profile")
+def person_profile(
+    session: Session = Depends(current_session),
+    target_email: str | None = Query(None),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    """AT07: profil individuel (formations, recommandations, obligations, certifications, accès, historique)."""
+    if session.role == "Finance":
+        raise HTTPException(status_code=403, detail="Finance role cannot view employee learning profiles")
+    st = runtime._require_state(isolated=isolated)
+    _, summaries = _compute_summaries(st)
+    allowed_pids = _scope_pids(st, session, summaries)
+
+    if target_email:
+        pid = st.identity.resolve_email(target_email)
+    elif session.role == "Employee":
+        pid = st.identity.resolve_email(session.email)
+    else:
+        raise HTTPException(status_code=400, detail="target_email is required for this role")
+    if not pid or pid not in allowed_pids:
+        raise HTTPException(status_code=403, detail="Access denied to requested employee record")
+    s = summaries.get(pid)
+    if not s:
+        raise HTTPException(status_code=404, detail="Employee not found in current population")
+
+    em = s.email
+    emails = st.identity.employees[pid].emails if pid in st.identity.employees else {em}
+    catalogue = st.workflows.catalogue
+
+    def _course_title(cid: str) -> str:
+        return clean_str((catalogue.get(cid) or {}).get("Title"))
+
+    obligations = [{
+        "obligation_id": o.obligation_id,
+        "kind": o.kind,
+        "course_or_cert_id": o.course_or_cert_id,
+        "title": o.title,
+        "source": o.source,
+        "target_date": _iso(o.target_date),
+        "duration_hours": o.duration_hours,
+        "training_status": o.training_status,
+        "compliance_status": o.compliance_status,
+        "completion_date": _iso(o.completion_date),
+        "late_completion": o.late_completion,
+    } for o in sorted(s.obligations, key=lambda o: (o.target_date is None, o.target_date or date.max))]
+
+    assignments = [
+        {**a, "Title": _course_title(a.get("CourseID", ""))}
+        for a in st.workflows.assignments if a["EmployeeEmail"] in emails
+    ]
+    certifications = [c for c in st.workflows.certifications.values() if c["EmployeeEmail"] in emails]
+    history = [{
+        "provider": a.provider,
+        "course_id": a.course_id,
+        "provider_content_id": a.provider_content_id,
+        "title": a.course_title or _course_title(a.course_id),
+        "activity_date": _iso(a.activity_period_date),
+        "completion_date": _iso(a.completion_date),
+        "is_completed": a.is_completed,
+        "progress_percent": a.progress_percent,
+        "observed_hours": a.observed_hours,
+        "source": f"{a.source_file}#{a.source_row}",
+    } for a in st.identity.activities if a.person_id == pid]
+    history.sort(key=lambda h: h["activity_date"] or "", reverse=True)
+
+    return {
+        **_person_row(st, s),
+        "obligations": obligations,
+        "assignments": assignments,
+        "certifications": certifications,
+        "platform_access": st.workflows.get_employee_platform_access(em, st.identity),
+        "learning_paths": st.workflows.evaluate_learning_paths(st.identity, employee_email=em),
+        "history": history,
+    }
 
 
 @app.post("/api/assignments")
 def create_assignment(
     payload: AssignmentCreatePayload,
-    role: str = Query("Training"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
+    r, em = session.role, session.email
     if r not in {"Training", "Manager", "Employee"}:
         raise HTTPException(status_code=403, detail="Role not allowed to create assignments")
     st = runtime._require_state(isolated=isolated)
-    if r == "Employee" and payload.employee_email.lower() != em:
+    if r == "Employee" and payload.employee_email.strip().lower() != em:
         raise HTTPException(status_code=403, detail="Employee can only self-enrol for own account")
     try:
         t_dt = parse_date_flex(payload.target_date) if payload.target_date else None
@@ -670,14 +911,55 @@ def create_assignment(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.post("/api/assignments/bulk")
+def create_bulk_assignment(
+    payload: BulkAssignmentPayload,
+    session: Session = Depends(current_session),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    """AT01: Training assigne en masse (liste d'emails et/ou une BU); une obligation datée par personne/cours."""
+    r, em = session.role, session.email
+    require_role(session, "Training", "Manager")
+    st = runtime._require_state(isolated=isolated)
+    targets: list[str] = [e.strip().lower() for e in payload.employee_emails if e.strip()]
+    if payload.bu:
+        if r != "Training":
+            raise HTTPException(status_code=403, detail="Only Training can assign by Business Unit")
+        targets += [
+            e.primary_email for e in st.identity.employees.values()
+            if e.is_active and e.primary_bu == payload.bu
+        ]
+    targets = list(dict.fromkeys(targets))
+    if not targets:
+        raise HTTPException(status_code=400, detail="No target employees selected")
+    t_dt = parse_date_flex(payload.target_date) if payload.target_date else None
+    created: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    for target in targets:
+        try:
+            created.append(st.workflows.create_assignment(
+                actor_email=em,
+                actor_role=r,
+                employee_email=target,
+                course_id=payload.course_id,
+                assign_type=payload.assign_type,
+                assigned_date=st.config.reference_date,
+                target_date=t_dt,
+                id_engine=st.identity,
+            ))
+        except (PermissionError, ValueError) as exc:
+            errors.append({"employee_email": target, "error": str(exc)})
+    return {"created": created, "created_count": len(created), "errors": errors}
+
+
 @app.post("/api/assignments/accept-recommendations")
 def accept_recommendations(
     payload: AcceptRecPayload,
-    role: str = Query("Employee"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
+    r, em = session.role, session.email
+    require_role(session, "Employee", "Training")
     st = runtime._require_state(isolated=isolated)
     target_em = payload.employee_email.lower() if r == "Training" else em
     if r == "Employee" and payload.employee_email.lower() != em:
@@ -689,11 +971,10 @@ def accept_recommendations(
 @app.post("/api/reminders")
 def send_reminder(
     payload: ReminderPayload,
-    role: str = Query("Manager"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
+    r, em = session.role, session.email
     if r != "Manager":
         raise HTTPException(status_code=403, detail="Only Manager can send reminders")
     st = runtime._require_state(isolated=isolated)
@@ -704,32 +985,46 @@ def send_reminder(
 
 
 @app.get("/api/requests")
-def list_requests(role: str = Query("Training"), email: str | None = Query(None), isolated: bool = Query(False)) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
+def list_requests(session: Session = Depends(current_session), isolated: bool = Query(False)) -> dict[str, Any]:
+    r, em = session.role, session.email
     st = runtime._require_state(isolated=isolated)
     reqs = list(st.workflows.requests.values())
     if r == "Employee":
         reqs = [q for q in reqs if q["EmployeeEmail"] == em]
+    elif r == "Manager":
+        mgr_pid = st.identity.resolve_email(em)
+        reports = set(st.identity.direct_reports.get(mgr_pid or "", []))
+        reqs = [q for q in reqs if st.identity.resolve_email(q["EmployeeEmail"]) in reports]
     elif r == "Finance":
         reqs = [q for q in reqs if float(q.get("CostEUR") or 0.0) > 0.0]
     enriched = []
     for q in reqs:
         d = dict(q)
         d["current_stage"] = st.workflows.current_pending_stage(q)
+        d["applicable_stages"] = st.workflows._applicable_stages(q)
+        d["CourseTitle"] = clean_str((st.workflows.catalogue.get(q.get("CourseID", "")) or {}).get("Title"))
+        d["approvals"] = sorted(
+            (a for a in st.workflows.approvals if a["RequestID"] == q["RequestID"]),
+            key=lambda a: a["Sequence"],
+        )
+        d["can_act"] = bool(
+            d["current_stage"] == r and st.workflows.can_act_on_request(em, r, q, st.identity)
+        )
         enriched.append(d)
-    return {"items": enriched}
+    enriched.sort(key=lambda d: (d.get("RequestDate") or "", d["RequestID"]), reverse=True)
+    return {"items": enriched, "approvers": st.workflows.approver_identities}
 
 
 @app.post("/api/requests")
 def create_request(
     payload: RequestCreatePayload,
-    role: str = Query("Employee"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
+    r, em = session.role, session.email
+    require_role(session, "Employee")
     st = runtime._require_state(isolated=isolated)
-    req_em = em if r == "Employee" else payload.employee_email.lower()
+    req_em = em
     req_dt = parse_date_flex(payload.request_date) if payload.request_date else st.config.reference_date
     assert req_dt is not None
     req = st.workflows.submit_training_request(
@@ -740,6 +1035,7 @@ def create_request(
         justification=payload.justification,
         request_date=req_dt,
         cost_centre=payload.cost_centre,
+        id_engine=st.identity,
     )
     return req
 
@@ -747,18 +1043,19 @@ def create_request(
 @app.post("/api/requests/decide")
 def decide_request(
     payload: ApprovalDecisionPayload,
-    role: str = Query("Manager"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
+    r, em = session.role, session.email
     if r not in {"Manager", "Training", "Finance"}:
         raise HTTPException(status_code=403, detail="Role cannot approve/reject requests")
     st = runtime._require_state(isolated=isolated)
     d_dt = parse_date_flex(payload.decision_date) if payload.decision_date else st.config.reference_date
     assert d_dt is not None
     try:
-        return st.workflows.decide_training_request(em, r, payload.request_id, payload.decision, d_dt)
+        return st.workflows.decide_training_request(
+            em, r, payload.request_id, payload.decision, d_dt, id_engine=st.identity
+        )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
@@ -768,11 +1065,10 @@ def decide_request(
 @app.post("/api/approvers")
 def set_approver(
     payload: ApproverConfigPayload,
-    role: str = Query("Training"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
+    r, em = session.role, session.email
     st = runtime._require_state(isolated=isolated)
     try:
         st.workflows.configure_approver(em, r, payload.stage_role, payload.approver_email)
@@ -783,16 +1079,33 @@ def set_approver(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.get("/api/certifications")
+def list_certifications(
+    session: Session = Depends(current_session),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    if session.role == "Finance":
+        raise HTTPException(status_code=403, detail="Finance role cannot view certification records")
+    st = runtime._require_state(isolated=isolated)
+    allowed = _scope_pids(st, session)
+    items = [
+        c for c in st.workflows.certifications.values()
+        if st.identity.resolve_email(c["EmployeeEmail"]) in allowed
+    ]
+    items.sort(key=lambda c: c["CertificationID"])
+    return {"count": len(items), "items": items}
+
+
 @app.post("/api/certifications")
 def register_certification(
     payload: CertificationCreatePayload,
-    role: str = Query("Employee"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
+    r, em = session.role, session.email
+    require_role(session, "Employee", "Training")
     st = runtime._require_state(isolated=isolated)
-    if r == "Employee" and payload.employee_email.lower() != em:
+    if r == "Employee" and payload.employee_email.strip().lower() != em:
         raise HTTPException(status_code=403, detail="Employee can only register own certification")
     try:
         ob_dt = parse_date_flex(payload.obtained_date)
@@ -808,6 +1121,8 @@ def register_certification(
             evidence_ref=payload.evidence_ref,
             cost_eur=payload.cost_eur,
             replaces_cert_id=payload.replaces_cert_id,
+            actor_email=em,
+            actor_role=r,
         )
         return cert
     except ValueError as exc:
@@ -817,11 +1132,10 @@ def register_certification(
 @app.post("/api/certifications/validate")
 def validate_certification(
     payload: CertificationValidatePayload,
-    role: str = Query("Training"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
+    r, em = session.role, session.email
     st = runtime._require_state(isolated=isolated)
     v_dt = parse_date_flex(payload.validated_date) if payload.validated_date else st.config.reference_date
     assert v_dt is not None
@@ -835,6 +1149,7 @@ def validate_certification(
 
 @app.get("/api/catalogue")
 def search_catalogue(
+    session: Session = Depends(current_session),
     q: str = Query(""),
     category: str | None = Query(None),
     include_inactive: bool = Query(False),
@@ -848,20 +1163,23 @@ def search_catalogue(
             continue
         if category and clean_str(c.get("Category")).lower() != category.strip().lower():
             continue
-        if ql and ql not in f"{c.get('CourseID', '')} {c.get('Title', '')} {c.get('Provider', '')}".lower():
+        haystack = " ".join(
+            clean_str(c.get(k)) for k in ("CourseID", "Title", "Description", "Provider", "Category")
+        ).lower()
+        if ql and ql not in haystack:
             continue
         items.append(c)
-    return {"items": items}
+    categories = sorted({clean_str(c.get("Category")) for c in st.workflows.catalogue.values() if c.get("Category")})
+    return {"count": len(items), "items": items, "categories": categories}
 
 
 @app.post("/api/catalogue")
 def upsert_catalogue(
     payload: CatalogueUpsertPayload,
-    role: str = Query("Training"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
+    r, em = session.role, session.email
     st = runtime._require_state(isolated=isolated)
     try:
         return st.workflows.upsert_catalogue_course(
@@ -875,7 +1193,7 @@ def upsert_catalogue(
                 "DurationHours": payload.duration_hours,
                 "CostEUR": payload.cost_eur,
                 "Provider": payload.provider,
-                "ProviderContentID": payload.provider_content_id or payload.course_id,
+                "ProviderContentID": payload.provider_content_id,
                 "ExternalURL": payload.external_url,
                 "URLProvenance": payload.url_provenance,
                 "Active": payload.active,
@@ -890,11 +1208,10 @@ def upsert_catalogue(
 @app.post("/api/catalogue/{course_id}/deactivate")
 def deactivate_catalogue(
     course_id: str,
-    role: str = Query("Training"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
+    r, em = session.role, session.email
     st = runtime._require_state(isolated=isolated)
     try:
         return st.workflows.deactivate_catalogue_course(em, r, course_id)
@@ -906,26 +1223,28 @@ def deactivate_catalogue(
 
 @app.get("/api/learning-paths")
 def get_learning_paths(
-    role: str = Query("Training"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
+    r, em = session.role, session.email
     if r == "Finance":
         raise HTTPException(status_code=403, detail="Finance role cannot view learning paths")
     st = runtime._require_state(isolated=isolated)
     target_em = em if r == "Employee" else None
-    return {"items": st.workflows.evaluate_learning_paths(st.identity, employee_email=target_em)}
+    items = st.workflows.evaluate_learning_paths(st.identity, employee_email=target_em)
+    if r == "Manager":
+        reports = set(st.identity.direct_reports.get(st.identity.resolve_email(em) or "", []))
+        items = [i for i in items if st.identity.resolve_email(i["employee_email"]) in reports]
+    return {"items": items}
 
 
 @app.post("/api/ai/ask")
 def ai_ask(
     payload: AiQueryPayload,
-    role: str = Query("Employee"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
+    r, em = session.role, session.email
     st = runtime._require_state(isolated=isolated)
     raw = runtime._raw_cache or runtime._load_all_sources()
     comp_engine = ComplianceAndKpiEngine(st.config)
@@ -943,6 +1262,7 @@ def ai_ask(
         question=payload.question,
         summaries=summaries,
         ifcam_changes=st.ifcam_change_report,
+        ifcam_diagnostics=st.ifcam_diagnostics,
         bu_filter=payload.bu_filter,
     )
     if not res["allowed"]:
@@ -952,37 +1272,48 @@ def ai_ask(
 
 @app.get("/api/notifications")
 def list_notifications(
-    role: str = Query("Employee"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
+    r, em = session.role, session.email
     st = runtime._require_state(isolated=isolated)
     items = []
     for n in st.workflows.notifications:
         if r == "Training":
             items.append(n.__dict__)
-        elif n.recipient_email == em or n.recipient_role == r:
+        elif n.recipient_email == em and n.recipient_role == r:
             items.append(n.__dict__)
     return {"items": items}
 
 
 @app.get("/api/audit")
-def list_audit(role: str = Query("Training"), isolated: bool = Query(False)) -> dict[str, Any]:
-    r, _ = runtime._validate_session(role)
+def list_audit(session: Session = Depends(current_session), isolated: bool = Query(False)) -> dict[str, Any]:
+    r = session.role
     if r not in {"Training", "Manager"}:
         raise HTTPException(status_code=403, detail="Unauthorized audit access")
     st = runtime._require_state(isolated=isolated)
-    return {"items": [e.__dict__ for e in st.workflows.audit_log[-100:]]}
+    events = st.workflows.audit_log
+    if r == "Manager":
+        mgr_email = session.email
+        report_pids = set(st.identity.direct_reports.get(st.identity.resolve_email(mgr_email) or "", []))
+        report_emails = {st.identity.employees[p].primary_email for p in report_pids}
+
+        def _visible(e: Any) -> bool:
+            if e.actor == mgr_email or e.entity_id in report_pids:
+                return True
+            d = e.details or {}
+            return any(clean_str(d.get(k)).lower() in report_emails for k in ("EmployeeEmail", "target"))
+
+        events = [e for e in events if _visible(e)]
+    return {"count": len(events), "items": [e.__dict__ for e in events[-100:]]}
 
 
 @app.get("/api/export/compliance.csv")
 def export_compliance_csv(
-    role: str = Query("Training"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> StreamingResponse:
-    r, em = runtime._validate_session(role, email)
+    r, em = session.role, session.email
     if r not in {"Training", "Manager", "Employee"}:
         raise HTTPException(status_code=403, detail="Unauthorized export")
     st = runtime._require_state(isolated=isolated)
@@ -1020,127 +1351,13 @@ def export_compliance_csv(
         headers={"Content-Disposition": "attachment; filename=compliance_export.csv"},
     )
 
-def recommend_catalogue_with_ai(
-        self,
-        session_role: str,
-        session_email: str,
-        query: str,
-        summaries: dict[str, EmployeeComplianceSummary],
-        max_results: int = 5,
-        free_only: bool = False,
-    ) -> dict[str, Any]:
-        q_clean = clean_str(query)
-        if _contains_injection(q_clean):
-            return {
-                "allowed": False,
-                "role": session_role,
-                "explanation": "Access denied: prompt instruction override is not permitted.",
-                "suggestions": [],
-            }
-
-        actor_pid = self.id_engine.resolve_email(session_email)
-        emp = self.id_engine.employees.get(actor_pid) if actor_pid else None
-
-        already_completed_ids = {
-            a.course_id
-            for a in self.id_engine.activities
-            if actor_pid and a.person_id == actor_pid and a.is_completed
-        }
-
-        query_tokens = set(re.findall(r"[a-zA-ZÀ-ÿ0-9]{3,}", q_clean.lower()))
-        role_tokens = re.findall(r"[a-zA-ZÀ-ÿ0-9]{3,}", f"{emp.role} {emp.job_title}".lower()) if emp else []
-
-        scored_courses: list[tuple[float, dict[str, Any], list[str]]] = []
-        for c in self.wf_engine.catalogue.values():
-            if not c.get("Active"):
-                continue
-            cost = float(c.get("CostEUR") or 0.0)
-            if free_only and cost > 0.0:
-                continue
-
-            cid = clean_str(c.get("CourseID"))
-            title = _sanitize_source_text(c.get("Title", ""))
-            category = _sanitize_source_text(c.get("Category", ""))
-            provider = _sanitize_source_text(c.get("Provider", ""))
-            url = clean_str(c.get("ExternalURL"))
-
-            if not provider or not url:
-                continue
-
-            haystack = f"{cid} {title} {category} {provider}".lower()
-            score = 0.0
-            reasons: list[str] = []
-
-            matched_q = [t for t in query_tokens if t in haystack]
-            if matched_q:
-                score += 3.0 * len(matched_q)
-                reasons.append(f"Matches query terms: {', '.join(sorted(matched_q))}")
-
-            matched_r = [t for t in set(role_tokens) if t in haystack]
-            if matched_r and session_role == "Employee":
-                score += 1.0 * len(matched_r)
-                reasons.append(f"Aligned with role/title ({', '.join(sorted(matched_r))})")
-
-            if cid not in already_completed_ids:
-                score += 0.5
-            else:
-                reasons.append("Already completed previously")
-
-            if not query_tokens:
-                score += 1.0
-                reasons.append("Active catalogue offering")
-
-            if score > 0:
-                scored_courses.append((score, c, reasons))
-
-        scored_courses.sort(key=lambda item: (-item[0], clean_str(item[1].get("CourseID"))))
-        top = scored_courses[:max_results]
-
-        suggestions = [
-            {
-                "CourseID": c["CourseID"],
-                "Title": _sanitize_source_text(c["Title"]),
-                "Provider": c["Provider"],
-                "Category": c["Category"],
-                "DurationHours": c["DurationHours"],
-                "CostEUR": c["CostEUR"],
-                "ExternalURL": c["ExternalURL"],
-                "URLProvenance": c.get("URLProvenance", "Synthetic navigation fixture"),
-                "Reason": "; ".join(reasons) if reasons else "Active catalogue match",
-            }
-            for _, c, reasons in top
-        ]
-
-        if not suggestions:
-            explanation = (
-                "No active catalogue courses matched your criteria. "
-                "Only active entries from Training_Catalogue.csv are eligible."
-            )
-        else:
-            titles_preview = ", ".join(f"{s['CourseID']} ({s['Title']})" for s in suggestions[:3])
-            explanation = (
-                f"Found {len(suggestions)} active catalogue course(s) grounded in Training_Catalogue.csv "
-                f"(including {titles_preview}). External URLs are supplied navigation fixtures."
-            )
-
-        return {
-            "allowed": True,
-            "role": session_role,
-            "query": q_clean,
-            "grounded_source": "Training_Catalogue.csv (Active=True only)",
-            "explanation": explanation,
-            "suggestions": suggestions,
-        }
-
-
 @app.post("/api/catalogue/ai-suggest")
 def ai_suggest_catalogue(
     payload: CatalogueSuggestPayload,
-    role: str = Query("Employee"),
-    email: str | None = Query(None),
+    session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
-    r, em = runtime._validate_session(role, email)
+    r, em = session.role, session.email
     if r == "Finance":
         raise HTTPException(status_code=403, detail="Finance role cannot access catalogue AI suggestions")
     st = runtime._require_state(isolated=isolated)
