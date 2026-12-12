@@ -19,7 +19,7 @@ def parse_date_flex(val: Any) -> date | None:
     s = str(val).strip()
     if not s or s.lower() in {"nan", "nat", "none", "null"}:
         return None
-    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S", "%m/%d/%Y"):
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%m/%d/%Y"):
         try:
             return datetime.strptime(s[:19], fmt).date()
         except ValueError:

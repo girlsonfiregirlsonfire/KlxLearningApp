@@ -18,6 +18,10 @@ from typing import Any
 ALLOWED_LANGS = ("ar", "fr", "en", "pt")
 MAX_SECONDS = 60
 SAMPLE_RATE = 16000
+TARGET_PEAK = 0.9  # niveau visé après normalisation
+MAX_GAIN = 20.0  # au-delà, ce n'est plus une voix faible mais du bruit
+NO_SPEECH_MAX = 0.6  # second essai sans VAD: seuils pour écarter les segments inventés
+MIN_AVG_LOGPROB = -1.0
 
 # Amorce par langue: oriente l'orthographe (derja en lettres arabes, vocabulaire de l'application).
 INITIAL_PROMPTS = {
@@ -92,6 +96,18 @@ def decode(data: bytes):
     return (np.concatenate(chunks).astype(np.float32) / 32768.0)
 
 
+def normalize(audio):
+    """Ramène le pic à TARGET_PEAK: un micro faible (gain automatique moindre sous Firefox) reste audible
+    pour la détection de voix. Le gain est plafonné pour ne pas amplifier un simple bruit de fond."""
+    import numpy as np
+
+    peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+    if peak <= 0.0:
+        return audio
+    gain = min(TARGET_PEAK / peak, MAX_GAIN)
+    return np.clip(audio * gain, -1.0, 1.0).astype(np.float32)
+
+
 def transcribe(data: bytes) -> dict[str, Any]:
     """Audio (webm/ogg/opus, wav, mp3…) -> {text, language, language_probability, duration_s, latency_s}."""
     t0 = time.perf_counter()
@@ -107,21 +123,31 @@ def transcribe(data: bytes) -> dict[str, Any]:
     if duration < 0.3:
         return {"text": "", "language": "", "language_probability": 0.0, "duration_s": round(duration, 2),
                 "latency_s": round(time.perf_counter() - t0, 2)}
+    audio = normalize(audio)
     model = _get_model()
     _, _, probs = model.detect_language(audio)
     allowed = [(lang, p) for lang, p in probs if lang in ALLOWED_LANGS]
     lang, prob = max(allowed, key=lambda x: x[1]) if allowed else ("en", 0.0)
-    segments, _ = model.transcribe(
-        audio,
-        language=lang,
-        beam_size=1,
-        temperature=0.0,
-        condition_on_previous_text=False,
-        without_timestamps=True,
-        vad_filter=True,
-        initial_prompt=INITIAL_PROMPTS.get(lang),
-    )
-    text = " ".join(s.text.strip() for s in segments).strip()
+
+    def run(vad: bool) -> str:
+        segments, _ = model.transcribe(
+            audio,
+            language=lang,
+            beam_size=1,
+            temperature=0.0,
+            condition_on_previous_text=False,
+            without_timestamps=True,
+            vad_filter=vad,
+            initial_prompt=INITIAL_PROMPTS.get(lang),
+        )
+        # Sans VAD, Whisper peut « entendre » du texte dans un bruit: on ne garde que les segments sûrs.
+        kept = [s for s in segments if vad or (s.no_speech_prob < NO_SPEECH_MAX and s.avg_logprob > MIN_AVG_LOGPROB)]
+        return " ".join(s.text.strip() for s in kept).strip()
+
+    text = run(vad=True)
+    if not text:
+        # Le filtre de silence peut écarter une voix faible (micro peu sensible, Firefox): second essai sans lui.
+        text = run(vad=False)
     return {
         "text": text,
         "language": lang,

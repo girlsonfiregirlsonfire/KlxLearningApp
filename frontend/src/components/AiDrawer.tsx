@@ -45,7 +45,12 @@ const LANG_TAG: Record<string, string> = {
 
 const canSpeak = typeof window !== 'undefined' && 'speechSynthesis' in window;
 // MediaRecorder existe dans Firefox, Chrome, Edge et Safari: l'audio est transcrit par le serveur.
-const canRecord = typeof window !== 'undefined' && typeof (window as any).MediaRecorder !== 'undefined' && !!navigator.mediaDevices?.getUserMedia;
+// Le micro n'est accessible que sur une page sûre (https ou localhost): sinon navigator.mediaDevices est absent.
+const secureContext = typeof window !== 'undefined' && window.isSecureContext;
+const canRecord = secureContext && typeof (window as any).MediaRecorder !== 'undefined' && !!navigator.mediaDevices?.getUserMedia;
+const recordUnavailable = !secureContext
+  ? 'Voice needs a secure page: open the app on https:// or http://localhost.'
+  : 'This browser cannot record audio.';
 const MAX_SECONDS = 60;
 
 function pickMime(): string {
@@ -53,14 +58,42 @@ function pickMime(): string {
   return ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/webm', 'audio/ogg', 'audio/mp4'].find((t) => MR.isTypeSupported?.(t)) || '';
 }
 
-function speak(text: string, lang: string) {
+/** Message clair selon l'erreur du micro (noms d'erreur standard, identiques dans Firefox et Chrome). */
+function micError(e: any): string {
+  switch (e?.name) {
+    case 'NotAllowedError':
+    case 'SecurityError':
+      return 'Microphone access was refused. Allow it from the microphone icon in the address bar, then try again.';
+    case 'NotFoundError':
+    case 'OverconstrainedError':
+      return 'No microphone was found. Plug one in or check the system sound settings.';
+    case 'NotReadableError':
+    case 'AbortError':
+      return 'The microphone is busy or blocked by the system. Close other apps using it and try again.';
+    default:
+      return `The microphone could not be started${e?.message ? `: ${e.message}` : '.'}`;
+  }
+}
+
+/** Les voix de synthèse peuvent se charger après le premier appel (liste vide): on les attend un court instant. */
+function loadVoices(synth: SpeechSynthesis): Promise<SpeechSynthesisVoice[]> {
+  const now = synth.getVoices();
+  if (now.length) return Promise.resolve(now);
+  return new Promise((resolve) => {
+    const done = () => resolve(synth.getVoices());
+    synth.addEventListener('voiceschanged', done, { once: true });
+    window.setTimeout(done, 1000);
+  });
+}
+
+async function speak(text: string, lang: string) {
   if (!canSpeak) return;
   const synth = window.speechSynthesis;
   synth.cancel();
+  const voices = await loadVoices(synth);
   const u = new SpeechSynthesisUtterance(text);
   u.lang = lang;
   // Voix la plus proche: même code (ar-TN), sinon même langue (ar-*), sinon celle du navigateur.
-  const voices = synth.getVoices();
   const base = lang.split('-')[0];
   u.voice = voices.find((v) => v.lang === lang) || voices.find((v) => v.lang.toLowerCase().startsWith(base)) || null;
   synth.speak(u);
@@ -84,8 +117,10 @@ export const AiDrawer: React.FC = () => {
   const [listening, setListening] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [seconds, setSeconds] = useState(0);
+  const [micReady, setMicReady] = useState(false);
   const [voiceError, setVoiceError] = useState('');
   const recRef = useRef<{ rec: MediaRecorder; stream: MediaStream; timer: number } | null>(null);
+  const startingRef = useRef(false);
   const endRef = useRef<HTMLDivElement>(null);
 
   // Une conversation appartient à une session: on ne garde jamais les réponses d'un autre rôle à l'écran.
@@ -150,37 +185,68 @@ export const AiDrawer: React.FC = () => {
       stopRecording();
       return;
     }
+    // Un second clic pendant la demande d'autorisation du micro ne doit pas ouvrir un second enregistrement.
+    if (startingRef.current) return;
+    startingRef.current = true;
     setVoiceError('');
     if (canSpeak) window.speechSynthesis.cancel();
     let stream: MediaStream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
-    } catch {
-      setVoiceError('Microphone access was refused. Allow it in the browser to send voice messages.');
+      // Gain automatique demandé explicitement: sous Firefox, sans lui, la voix peut être trop faible pour être reconnue.
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+      });
+    } catch (e: any) {
+      startingRef.current = false;
+      setVoiceError(micError(e));
       return;
     }
     const mime = pickMime();
-    const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+    let rec: MediaRecorder;
+    try {
+      rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+    } catch {
+      rec = new MediaRecorder(stream);
+    }
     const parts: Blob[] = [];
-    rec.ondataavailable = (e) => e.data.size && parts.push(e.data);
+    let started = 0;
+    // Le micro peut mettre jusqu'à ~2 s à produire du son (premier enregistrement sous Firefox): ce qui est dit
+    // avant serait perdu. On n'invite donc à parler qu'à l'arrivée du premier morceau d'audio.
+    rec.ondataavailable = (e) => {
+      if (!e.data.size) return;
+      parts.push(e.data);
+      if (!started) {
+        started = Date.now();
+        setMicReady(true);
+      }
+    };
+    rec.onerror = (e: any) => {
+      setVoiceError(`Recording failed${e?.error?.message ? `: ${e.error.message}` : '.'}`);
+      if (rec.state === 'recording') rec.stop();
+    };
     rec.onstop = () => {
       const r = recRef.current;
       if (r) window.clearInterval(r.timer);
       stream.getTracks().forEach((t) => t.stop());
       recRef.current = null;
       setListening(false);
+      setMicReady(false);
       const blob = new Blob(parts, { type: rec.mimeType || mime || 'audio/webm' });
       if (blob.size > 0) sendVoice(blob);
     };
-    const started = Date.now();
     setSeconds(0);
+    setMicReady(false);
     const timer = window.setInterval(() => {
+      if (!started) return;
       const s = Math.floor((Date.now() - started) / 1000);
       setSeconds(s);
       if (s >= MAX_SECONDS) rec.state === 'recording' && rec.stop();
     }, 250);
     recRef.current = { rec, stream, timer };
-    rec.start();
+    // Petits morceaux: le premier arrive dès que le micro produit du son, et l'audio est déjà collecté
+    // si l'enregistrement s'arrête brusquement.
+    rec.start(250);
+    startingRef.current = false;
     setListening(true);
   };
 
@@ -281,10 +347,14 @@ export const AiDrawer: React.FC = () => {
         >
           {voiceError ? (
             voiceError
+          ) : listening && !micReady ? (
+            <>
+              <Loader2 className="w-3 h-3 animate-spin" /> Starting the microphone… wait for “Speak now”.
+            </>
           ) : listening ? (
             <>
               <span className="w-2 h-2 rounded-full bg-rose-600 animate-pulse" />
-              Recording {seconds}s / {MAX_SECONDS}s — speak in any language, tap the square to send.
+              Speak now · {seconds}s / {MAX_SECONDS}s — any language, tap the square to send.
             </>
           ) : (
             <>
@@ -321,9 +391,15 @@ export const AiDrawer: React.FC = () => {
             {transcribing ? <Loader2 className="w-4 h-4 animate-spin" /> : listening ? <Square className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
           </button>
         ) : (
-          <span className="p-2 text-slate-300" title="This browser cannot record audio">
+          <button
+            type="button"
+            onClick={() => setVoiceError(recordUnavailable)}
+            className="p-2 rounded-lg text-slate-300"
+            aria-label="Voice messages unavailable"
+            title={recordUnavailable}
+          >
             <Mic className="w-4 h-4" />
-          </span>
+          </button>
         )}
         <button type="submit" disabled={loading || listening || transcribing} className="bg-brand-700 text-white p-2 rounded-lg hover:bg-brand-800 disabled:opacity-50" aria-label="Send">
           <Send className="w-4 h-4" />

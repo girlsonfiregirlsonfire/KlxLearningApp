@@ -203,6 +203,17 @@ def test_voice_audio_is_decoded_to_16k_mono():
     assert abs(len(audio) - 24000) < 400 and audio.dtype.name == "float32"
 
 
+def test_quiet_voice_is_amplified_but_noise_is_capped():
+    """A quiet recording is brought to the target level; the gain is capped so near-silence stays quiet."""
+    import numpy as np
+    import speech
+
+    quiet = speech.decode(_wav(1.0)) * 0.2  # pic ~0.05: gain ~18, sous le plafond
+    assert abs(float(np.abs(speech.normalize(quiet)).max()) - speech.TARGET_PEAK) < 0.01
+    hiss = np.full(1600, 0.001, dtype=np.float32)
+    assert float(np.abs(speech.normalize(hiss)).max()) <= 0.001 * speech.MAX_GAIN + 1e-6
+
+
 def test_voice_endpoint_rules(api):
     """Finance is refused; with speech turned off the server says so; an empty body is rejected."""
     assert api.client.post("/api/ai/voice", content=_wav(), headers={"X-Session-Token": api.tokens["Finance"], "Content-Type": "audio/wav"}).status_code == 403

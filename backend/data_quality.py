@@ -1,4 +1,4 @@
-"""Data-quality pipeline: profiling, cleaning checks, gap-filling suggestions and features.
+"""Data-quality pipeline: profiling, anomaly checks and validated gap-filling suggestions for the AI context.
 
 Safety contract (FD sections 3.3, 3.6, 3.7 and 5):
 - The source frames are never modified. Everything here is computed on copies and
@@ -243,28 +243,6 @@ class RuleResult:
     @property
     def precision(self) -> float | None:
         return round(self.backtest_correct / self.backtest_known, 4) if self.backtest_known else None
-
-    def to_dict(self, include_items: bool = False) -> dict[str, Any]:
-        d = {
-            "rule_id": self.rule_id,
-            "dataset": self.dataset,
-            "dataset_label": DATASET_LABELS.get(self.dataset, self.dataset),
-            "column": self.column,
-            "method": self.method,
-            "caution": self.caution,
-            "backtest": {
-                "known_rows": self.coverage_known,
-                "predicted_rows": self.backtest_known,
-                "correct": self.backtest_correct,
-                "precision": self.precision,
-                "coverage": round(self.backtest_known / self.coverage_known, 4) if self.coverage_known else None,
-            },
-            "status": self.status,
-            "suggestion_count": len(self.suggestions),
-        }
-        if include_items:
-            d["items"] = [s.__dict__ for s in self.suggestions]
-        return d
 
 
 def _finalize(rule: RuleResult) -> RuleResult:
@@ -525,125 +503,6 @@ def _num(v: Any) -> float | None:
         return float(s)
     except ValueError:
         return None
-
-
-# --------------------------------------------------------------------------- cleaned export
-
-
-def clean_frame(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, int]]:
-    """Safe, reversible cleaning on a copy: trim text, drop fully blank rows,
-    lower-case email columns, ISO dates where the value parses. Nothing is filled."""
-    out = df.copy(deep=True)
-    stats = {"rows_in": len(out), "blank_rows_dropped": 0, "cells_trimmed": 0, "emails_lowercased": 0, "dates_iso": 0}
-    data_cols = [c for c in out.columns if c != "_row_number"]
-    if "_row_number" not in out.columns:
-        out.insert(0, "_row_number", [i + 2 for i in range(len(out))])
-    blank = out[data_cols].apply(_empty_mask).all(axis=1)
-    stats["blank_rows_dropped"] = int(blank.sum())
-    out = out[~blank]
-    for c in data_cols:
-        col = out[c]
-        is_date_col = "date" in c.lower() and "update" not in c.lower()
-        is_email_col = "email" in c.lower() or c in {"ID", "Login"}
-        new_vals = []
-        for v in col:
-            if v is None or (isinstance(v, float) and pd.isna(v)):
-                new_vals.append("")
-                continue
-            sv = v if isinstance(v, str) else str(v)
-            t = sv.strip()
-            if t != sv:
-                stats["cells_trimmed"] += 1
-            if t.lower() in {"nan", "nat", "none", "null"}:
-                t = ""
-            if is_email_col and t and t != t.lower() and "@" in t:
-                t = t.lower()
-                stats["emails_lowercased"] += 1
-            if is_date_col and t:
-                d = parse_date_flex(t)
-                if d and d.isoformat() != t:
-                    t = d.isoformat()
-                    stats["dates_iso"] += 1
-            new_vals.append(t)
-        out[c] = new_vals
-    stats["rows_out"] = len(out)
-    return out.rename(columns={"_row_number": "source_row"}), stats
-
-
-def cleaned_with_suggestions(raw: dict[str, Any], dataset: str, rules: list[RuleResult]) -> tuple[pd.DataFrame, dict[str, int]]:
-    """Cleaned copy of one dataset plus <col>__suggested / __confidence / __rule columns.
-    The original column is never overwritten."""
-    df = raw.get(dataset)
-    if not isinstance(df, pd.DataFrame):
-        raise KeyError(dataset)
-    out, stats = clean_frame(df)
-    by_row: dict[str, dict[int, Suggestion]] = defaultdict(dict)
-    rule_of: dict[int, str] = {}
-    for r in rules:
-        if r.dataset != dataset or r.status != "active":
-            continue
-        for sg in r.suggestions:
-            by_row[sg.column][sg.source_row] = sg
-            rule_of[id(sg)] = r.rule_id
-    for col, items in by_row.items():
-        out[f"{col}__suggested"] = [items[n].suggested if n in items else "" for n in out["source_row"]]
-        out[f"{col}__confidence"] = [f"{items[n].confidence:.2f}" if n in items else "" for n in out["source_row"]]
-        out[f"{col}__rule"] = [rule_of[id(items[n])] if n in items else "" for n in out["source_row"]]
-    stats["suggested_cells"] = sum(len(v) for v in by_row.values())
-    return out, stats
-
-
-# --------------------------------------------------------------------------- features
-
-
-def build_features(identity: Any, summaries: dict[str, Any] | None, ref_date: date) -> list[dict[str, Any]]:
-    """One row per person, derived only from resolved data. No sensitive attributes."""
-    acts: dict[str, list[Any]] = defaultdict(list)
-    for a in getattr(identity, "activities", []):
-        if a.person_id:
-            acts[a.person_id].append(a)
-    rows: list[dict[str, Any]] = []
-    for pid, e in identity.employees.items():
-        start = e.internalization_date or e.entry_date
-        mine = acts.get(pid, [])
-        hours_known = [a.observed_hours for a in mine if a.observed_hours is not None]
-        last = max((a.activity_period_date for a in mine if a.activity_period_date and a.activity_period_date <= ref_date), default=None)
-        s = (summaries or {}).get(pid)
-        rows.append({
-            "person_id": pid,
-            "email": e.primary_email,
-            "is_active": e.is_active,
-            "category": e.category,
-            "primary_bu": e.primary_bu or "Unknown",
-            "bu_supported": e.bu_supported,
-            "has_role": bool(e.role),
-            "has_manager": bool(e.manager_email),
-            "tenure_years": round((ref_date - start).days / 365.25, 2) if start and start <= ref_date else None,
-            "activities": len(mine),
-            "completed_activities": sum(1 for a in mine if a.is_completed),
-            "providers": "|".join(sorted({a.provider for a in mine})),
-            "observed_hours": round(sum(hours_known), 4) if hours_known else 0.0,
-            "activities_missing_hours": sum(1 for a in mine if a.observed_hours is None),
-            "last_activity_date": last.isoformat() if last else None,
-            "days_since_last_activity": (ref_date - last).days if last else None,
-            "obligations": s.obligations_total if s else None,
-            "obligations_at_risk": s.obligations_at_risk if s else None,
-            "obligations_non_compliant": s.obligations_non_compliant if s else None,
-            "compliance_status": s.status if s else None,
-        })
-    return rows
-
-
-FEATURE_DOC = {
-    "tenure_years": "Years from internalization date (or entry date) to the reference date; empty when unknown.",
-    "activities": "Activity records resolved to the person, all providers.",
-    "completed_activities": "Activities meeting the provider completion rule (FD 3.8).",
-    "observed_hours": "Sum of known spent hours; missing hours are not estimated.",
-    "activities_missing_hours": "Activities whose hours are missing (kept missing).",
-    "days_since_last_activity": "Days between the last dated activity and the reference date.",
-    "obligations*": "From the same compliance engine as the dashboards.",
-    "has_role / has_manager / bu_supported": "Data completeness flags for HR follow-up.",
-}
 
 
 # --------------------------------------------------------------------------- report

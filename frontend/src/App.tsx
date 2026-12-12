@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, BookOpen, CheckCircle, CloudSun, Compass, Database, FileUp, Gavel, GraduationCap, LayoutDashboard, Network, Settings, X } from 'lucide-react';
+import { Bell, BookOpen, CheckCircle, CloudSun, Compass, FileUp, Gavel, GraduationCap, LayoutDashboard, Network, Settings, X } from 'lucide-react';
 import { useSession } from './context/SessionContext';
 import { Role } from './types/api';
 import { RoleSwitcherBar } from './components/RoleSwitcherBar';
@@ -11,14 +11,13 @@ import { CataloguePage } from './pages/CataloguePage';
 import { ApprovalsPage } from './pages/ApprovalsPage';
 import { IfcamAdminPage } from './pages/IfcamAdminPage';
 import { NotificationsPage } from './pages/NotificationsPage';
-import { DataQualityPage } from './pages/DataQualityPage';
 import { HrImportsPage } from './pages/HrImportsPage';
 import { ForecastPage } from './pages/ForecastPage';
 import { MobilityPage } from './pages/MobilityPage';
 import { AuditSimPage } from './pages/AuditSimPage';
 import { OrgChartPage } from './pages/OrgChartPage';
 
-type TabKey = 'dashboard' | 'weather' | 'mobility' | 'auditsim' | 'orgchart' | 'mylearning' | 'catalogue' | 'approvals' | 'admin' | 'dataquality' | 'imports' | 'notifications';
+type TabKey = 'dashboard' | 'weather' | 'mobility' | 'auditsim' | 'orgchart' | 'mylearning' | 'catalogue' | 'approvals' | 'admin' | 'imports' | 'notifications';
 
 interface NavItem {
   key: TabKey;
@@ -82,12 +81,6 @@ const NAV: NavItem[] = [
     label: (r) => (r === 'Training' ? 'Rules, IFCAM & audit' : 'Team audit trail'),
     icon: <Settings className="w-4 h-4" />,
     roles: ['Manager', 'Training'],
-  },
-  {
-    key: 'dataquality',
-    label: () => 'Data quality',
-    icon: <Database className="w-4 h-4" />,
-    roles: ['Training'],
   },
   {
     key: 'imports',
@@ -200,7 +193,6 @@ export const App: React.FC = () => {
             {current === 'catalogue' && <CataloguePage />}
             {current === 'approvals' && <ApprovalsPage />}
             {current === 'admin' && <IfcamAdminPage />}
-            {current === 'dataquality' && <DataQualityPage />}
             {current === 'imports' && <HrImportsPage />}
             {current === 'notifications' && <NotificationsPage />}
           </div>

@@ -275,23 +275,19 @@ ajoutez `?isolated=true` à chaque appel. `POST /api/snapshot/restore` revient a
 
 ---
 
-## S16 — Qualité des données et contexte IA
+## S16 — Contexte IA : indicateurs et données manquantes
 
-**Rôles :** Training, Employee, Manager · **Spécification :** FD 3.3, 3.6, 3.7 (valeurs manquantes jamais inventées), AT12
+**Rôles :** Training, Employee · **Spécification :** FD 3.3, 3.6, 3.7 (valeurs manquantes jamais inventées), AT12
 
-1. En Training, lire les KPI, puis ouvrir le rapport qualité (`GET /api/data-quality`).
-2. Relire les KPI.
-3. En Employee, poser une question à l'assistant IA ; en Training aussi.
-4. En Manager, ouvrir le rapport qualité.
+1. En Training, lire les KPI.
+2. En Employee, poser une question à l'assistant IA ; en Training aussi.
+3. Relire les KPI, puis appeler `GET /api/data-quality`.
 
 **Attendu :**
-- le rapport indique que les suggestions ne sont jamais appliquées aux calculs ;
-- la règle « date d'entrée depuis l'historique » est rejetée (précision 19,8 %) et ne propose rien ;
-- chaque règle active retrouve au moins 90 % des valeurs déjà connues ;
+- le contexte IA de l'employé contient ses indicateurs (heures observées) et ses champs RH manquants ;
+- le contexte IA Training ne contient que des comptes (suggestions en attente), aucune valeur suggérée ;
 - les KPI sont identiques avant et après ;
-- le contexte IA de l'employé contient ses indicateurs (22,48 h observées) et ses champs RH manquants ;
-- le contexte IA Training ne contient que des comptes (1049 suggestions en attente), aucune valeur suggérée ;
-- 4 → 403.
+- il n'existe pas de page qualité des données : 404.
 
 ---
 

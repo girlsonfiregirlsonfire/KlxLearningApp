@@ -3,11 +3,12 @@ import { Gender } from '../types/api';
 
 /**
  * Avatar illustré (SVG, sans image externe): femme ou homme selon la colonne Gender du fichier RH.
- * Teint, cheveux et tenue sont dérivés du nom: chaque personne garde toujours le même avatar.
+ * Même teint pour tous; cheveux et tenue sont dérivés du nom: chaque personne garde toujours le même avatar.
  * Genre inconnu: initiales.
  */
 
-const SKIN = ['#f9d7c0', '#f1c27d', '#e0ac69', '#c68642', '#8d5524'];
+// Même teint pour tout le monde (choix produit); cheveux, tenue et fond varient selon le nom.
+const SKIN_TONE = '#f2c9a5';
 const HAIR = ['#2b1d14', '#4a3123', '#7b4a2a', '#c58c46', '#1f2937', '#a8552e'];
 const OUTFIT = ['#157aa9', '#3bb4e5', '#135f83', '#0f766e', '#7c3aed', '#be185d', '#475569'];
 const BG = ['#d7effa', '#e0f2fe', '#ede9fe', '#fce7f3', '#dcfce7', '#fef3c7', '#e2e8f0'];
@@ -38,7 +39,7 @@ export const Avatar: React.FC<{ name: string; gender?: Gender | string; size?: n
   className = '',
 }) => {
   const h = hash(name || '?');
-  const skin = pick(SKIN, h, 0);
+  const skin = SKIN_TONE;
   const hair = pick(HAIR, h, 3);
   const outfit = pick(OUTFIT, h, 6);
   const bg = pick(BG, h, 9);
