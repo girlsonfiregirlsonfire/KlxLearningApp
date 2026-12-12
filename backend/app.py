@@ -682,6 +682,86 @@ def ifcam_summary(session: Session = Depends(current_session), isolated: bool = 
     }
 
 
+def _plain(v: Any) -> Any:
+    """Valeur JSON lisible: NaN/NaT -> None, dates -> ISO, le reste tel quel ou en texte."""
+    if v is None:
+        return None
+    try:
+        if v != v:  # NaN / NaT
+            return None
+    except Exception:
+        pass
+    if hasattr(v, "isoformat"):
+        return v.isoformat()[:10] if getattr(v, "hour", 0) in (0, 12) else v.isoformat()
+    if isinstance(v, (bool, int, float, str)):
+        return v
+    return str(v)
+
+
+@app.get("/api/ifcam/trace")
+def ifcam_trace(
+    external_id: str = Query(..., min_length=1),
+    session: Session = Depends(current_session),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    """AT14: trace d'un enregistrement de l'annuaire IFCAM jusqu'à ses sources: valeur précédente
+    (annuaire fourni), ligne RH retenue (fichier + ligne), mouvements appliqués et diff champ par champ."""
+    require_role(session, "Training")
+    st = runtime._require_state(isolated=isolated)
+    raw = runtime._raw_cache or runtime._load_all_sources()
+    xid = external_id.strip()
+
+    current = next((r for r in st.ifcam_directory if r.get("ExternalId") == xid), None)
+    changes = [r for r in st.ifcam_change_report if r.get("ExternalId") == xid]
+    df_prev = raw["df_prev"]
+    prev_col = "ExternalID" if "ExternalID" in df_prev.columns else "ExternalId"
+    prev_rows = df_prev[df_prev[prev_col].astype(str).str.strip() == xid]
+    previous = {k: _plain(v) for k, v in prev_rows.iloc[0].items()} if len(prev_rows) else None
+    if current is None and previous is None and not changes:
+        raise HTTPException(status_code=404, detail=f"ExternalId {xid} is in neither the previous nor the generated directory")
+
+    codes = {clean_str((current or {}).get("Code"))} - {""}
+    emails = {clean_str((current or {}).get("Mail")).lower(), clean_str((previous or {}).get("Email")).lower()} - {""}
+    df_hr = raw["df_hr"]
+    hr_match = df_hr[
+        df_hr["Internal KLx"].astype(str).str.strip().isin(codes)
+        | df_hr["External KLx"].astype(str).str.strip().isin(codes)
+        | df_hr["Email K Lx"].astype(str).str.strip().str.lower().isin(emails)
+    ]
+    hr_fields = ["Full Name", "Employee Type", "Internal KLx", "External KLx", "Business Unit", "Team", "Email K Lx",
+                 "Job Title", "Role", "Manager", "Manager Email", "Entry Date", "Internalization Date", "Leave Date", "Is Active"]
+    hr_rows = [
+        {"source_file": "KLx360_Employee_ 18 Nov 2026 15_15.xlsx", "source_row": int(r["_row_number"]),
+         **{f: _plain(r.get(f)) for f in hr_fields}}
+        for _, r in hr_match.iterrows()
+    ]
+
+    df_mov = raw["df_mov"]
+    mov_rows = []
+    for idx, m in df_mov.iterrows():
+        before_id = clean_str(m.get("EmployeeExternalIDBefore"))
+        before_mail = clean_str(m.get("EmployeeEmailBefore")).lower()
+        after = clean_str(m.get("AfterJSON"))
+        if before_id == xid or (before_mail and before_mail in emails) or any(c and c in after for c in codes):
+            mov_rows.append({
+                "source_file": "Employee_Movements.csv", "source_row": int(idx) + 2,
+                "MovementID": clean_str(m.get("MovementID")), "Scenario": clean_str(m.get("Scenario")),
+                "EffectiveDate": clean_str(m.get("EffectiveDate")), "BeforeJSON": clean_str(m.get("BeforeJSON")),
+                "AfterJSON": after, "applied": clean_str(m.get("MovementID")) in (st.applied_movement_ids or set()),
+            })
+
+    diagnostics = [d for d in st.ifcam_diagnostics if clean_str(d.get("external_id")) == xid]
+    return {
+        "external_id": xid,
+        "current": current,
+        "previous": previous,
+        "changes": changes,
+        "hr_rows": hr_rows,
+        "movements": mov_rows,
+        "diagnostics": diagnostics,
+    }
+
+
 @app.get("/api/ifcam/export/{kind}")
 def ifcam_export(kind: str, session: Session = Depends(current_session)) -> FileResponse:
     """AT03/AT16: téléchargement du CSV 28 colonnes et du Change Report générés au baseline."""

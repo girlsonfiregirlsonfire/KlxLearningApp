@@ -3,7 +3,7 @@ import { Ban, ExternalLink, Pencil, Plus, Search, Sparkles, UserPlus } from 'luc
 import { useSession } from '../context/SessionContext';
 import { apiFetch } from '../api/client';
 import { CatalogueItem, CatalogueSuggestion, PersonItem } from '../types/api';
-import { Card, Empty, Modal, btn, fmtEur, input } from '../components/ui';
+import { Card, Empty, Modal, btn, fmtDuration, fmtEur, input } from '../components/ui';
 
 interface CourseForm {
   course_id: string | null;
@@ -98,7 +98,7 @@ const CourseEditor: React.FC<{ initial: CourseForm; categories: string[]; onDone
       {field('Provider *', <input required value={f.provider} onChange={(e) => setF({ ...f, provider: e.target.value })} placeholder="IFCAM, LinkedIn, Pluralsight…" className={`${input} w-full`} />)}
       {field('Description', <textarea rows={2} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} className={`${input} w-full`} />, 'sm:col-span-4')}
       {field('External URL *', <input required type="url" value={f.external_url} onChange={(e) => setF({ ...f, external_url: e.target.value })} placeholder="https://learning.example.invalid/…" className={`${input} w-full`} />, 'sm:col-span-2')}
-      {field('Duration (hours)', <input type="number" min={0} step="0.25" value={f.duration_hours} onChange={(e) => setF({ ...f, duration_hours: Number(e.target.value) })} className={`${input} w-full`} />)}
+      {field('Duration (hours)', <input type="number" min={0} step="any" value={f.duration_hours} onChange={(e) => setF({ ...f, duration_hours: Number(e.target.value) })} className={`${input} w-full`} />)}
       {field('Cost (EUR)', <input type="number" min={0} step="0.01" value={f.cost_eur} onChange={(e) => setF({ ...f, cost_eur: Number(e.target.value) })} className={`${input} w-full`} />)}
       <div className="sm:col-span-4 flex justify-end gap-2">
         <button type="button" onClick={onDone} className={btn.secondary}>
@@ -244,7 +244,7 @@ const RequestDialog: React.FC<{ course: CatalogueItem; onClose: () => void }> = 
   const [justification, setJustification] = useState('');
   const [costCentre, setCostCentre] = useState('');
   const [cost, setCost] = useState<number>(course.CostEUR || 0);
-  const [hours, setHours] = useState<number>(course.DurationHours ?? 0);
+  const [hours, setHours] = useState<number>(Number((course.DurationHours ?? 0).toFixed(2)));
   const [busy, setBusy] = useState(false);
 
   const submit = async (e: React.FormEvent) => {
@@ -285,7 +285,7 @@ const RequestDialog: React.FC<{ course: CatalogueItem; onClose: () => void }> = 
           </label>
           <label className="space-y-1">
             <span className="text-slate-500">Duration (hours)</span>
-            <input type="number" min={0} step="0.25" value={hours} onChange={(e) => setHours(Number(e.target.value))} className={`${input} w-full`} />
+            <input type="number" min={0} step="any" value={hours} onChange={(e) => setHours(Number(e.target.value))} className={`${input} w-full`} />
           </label>
         </div>
         <label className="space-y-1 block">
@@ -335,7 +335,7 @@ const AiSuggest: React.FC = () => {
   };
 
   return (
-    <Card title="AI-assisted course suggestions" icon={<Sparkles className="w-4 h-4 text-indigo-600" />}>
+    <Card title="AI-assisted course suggestions" icon={<Sparkles className="w-4 h-4 text-brand-700" />}>
       <form onSubmit={ask} className="flex flex-wrap items-center gap-2">
         <input
           value={query}
@@ -363,14 +363,14 @@ const AiSuggest: React.FC = () => {
               {res.suggestions.map((s) => (
                 <li key={s.CourseID} className="px-3 py-2 text-xs flex justify-between gap-2">
                   <div>
-                    <span className="font-mono text-indigo-600">{s.CourseID}</span> <b>{s.Title}</b>{' '}
+                    <span className="font-mono text-brand-700">{s.CourseID}</span> <b>{s.Title}</b>{' '}
                     <span className="text-slate-500">
                       • {s.Provider} • {fmtEur(s.CostEUR)}
                     </span>
                     {s.Reason && <div className="text-[11px] text-slate-500">{s.Reason}</div>}
                   </div>
                   {s.ExternalURL && (
-                    <a href={s.ExternalURL} target="_blank" rel="noreferrer" className="text-slate-500 hover:text-indigo-600 shrink-0">
+                    <a href={s.ExternalURL} target="_blank" rel="noreferrer" className="text-slate-500 hover:text-brand-700 shrink-0">
                       <ExternalLink className="w-3.5 h-3.5" />
                     </a>
                   )}
@@ -474,7 +474,7 @@ export const CataloguePage: React.FC = () => {
       </div>
 
       {editing && (
-        <Card title={editing.course_id ? `Edit ${editing.course_id}` : 'New catalogue course'} icon={<Pencil className="w-4 h-4 text-indigo-600" />}>
+        <Card title={editing.course_id ? `Edit ${editing.course_id}` : 'New catalogue course'} icon={<Pencil className="w-4 h-4 text-brand-700" />}>
           <CourseEditor key={editing.course_id || 'new'} initial={editing} categories={categories} onDone={() => setEditing(null)} />
         </Card>
       )}
@@ -494,9 +494,9 @@ export const CataloguePage: React.FC = () => {
             >
               <div>
                 <div className="flex items-center justify-between gap-2 mb-1">
-                  <span className="text-[11px] font-mono font-semibold text-indigo-600">{c.CourseID}</span>
+                  <span className="text-[11px] font-mono font-semibold text-brand-700">{c.CourseID}</span>
                   <span className="text-[11px] px-2 py-0.5 rounded bg-slate-100 text-slate-600 font-medium">
-                    {c.Provider} • {c.DurationHours ?? '—'}h • {fmtEur(c.CostEUR)}
+                    {c.Provider} • {fmtDuration(c.DurationHours)} • {fmtEur(c.CostEUR)}
                   </span>
                 </div>
                 <h4 className="text-sm font-bold text-slate-900 line-clamp-2">{c.Title}</h4>
@@ -512,7 +512,7 @@ export const CataloguePage: React.FC = () => {
                   href={c.ExternalURL}
                   target="_blank"
                   rel="noreferrer"
-                  className="text-slate-500 hover:text-indigo-600 inline-flex items-center gap-1"
+                  className="text-slate-500 hover:text-brand-700 inline-flex items-center gap-1"
                   title={c.URLProvenance}
                 >
                   Open <ExternalLink className="w-3 h-3" />

@@ -99,7 +99,7 @@ export const ApprovalsPage: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      <Card title="Approver identities" icon={<UserCog className="w-4 h-4 text-indigo-600" />}>
+      <Card title="Approver identities" icon={<UserCog className="w-4 h-4 text-brand-700" />}>
         <div className="flex flex-wrap gap-3 text-xs mb-3">
           <span className="px-2 py-1 rounded bg-slate-100">
             Manager stage: <b>the requester's direct HR manager</b>

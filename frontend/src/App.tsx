@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, BookOpen, CheckCircle, GraduationCap, LayoutDashboard, Settings } from 'lucide-react';
+import { Bell, BookOpen, CheckCircle, GraduationCap, LayoutDashboard, Settings, X } from 'lucide-react';
 import { useSession } from './context/SessionContext';
 import { Role } from './types/api';
 import { RoleSwitcherBar } from './components/RoleSwitcherBar';
@@ -61,44 +61,101 @@ const NAV: NavItem[] = [
   },
 ];
 
+const NavList: React.FC<{ items: NavItem[]; current: TabKey; role: Role; onSelect: (k: TabKey) => void }> = ({
+  items,
+  current,
+  role,
+  onSelect,
+}) => (
+  <nav className="space-y-1" aria-label="Main">
+    {items.map((item) => {
+      const active = current === item.key;
+      return (
+        <button
+          key={item.key}
+          onClick={() => onSelect(item.key)}
+          aria-current={active ? 'page' : undefined}
+          className={`group relative w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-[13px] font-medium transition ${
+            active ? 'bg-brand-700 text-white shadow-sm shadow-brand-900/20' : 'text-slate-600 hover:bg-white hover:text-slate-900 hover:shadow-sm'
+          }`}
+        >
+          <span className={active ? 'text-white' : 'text-slate-400 group-hover:text-brand-700'}>{item.icon}</span>
+          {item.label(role)}
+        </button>
+      );
+    })}
+  </nav>
+);
+
+const SessionCard: React.FC = () => {
+  const { role, email } = useSession();
+  return (
+    <div className="rounded-2xl bg-gradient-to-br from-brand-700 to-brand-900 p-4 text-white shadow-sm">
+      <p className="text-[11px] uppercase tracking-wide text-brand-200">Signed in as {role}</p>
+      <p className="mt-1 text-xs font-medium break-all" data-testid="sidebar-identity">{email || '…'}</p>
+      <p className="mt-3 text-[11px] leading-relaxed text-brand-100">KLx Learning Hub — compliance, learning and IFCAM directory, Crédit Agricole Group.</p>
+    </div>
+  );
+};
+
 export const App: React.FC = () => {
   const { role } = useSession();
   const [tab, setTab] = useState<TabKey>('dashboard');
+  const [menuOpen, setMenuOpen] = useState(false);
   const allowed = NAV.filter((n) => n.roles.includes(role));
+  // Onglet effectif calculé au rendu: une page interdite au nouveau rôle n'est jamais montée,
+  // même un instant (évite des appels API refusés lors d'un changement de rôle).
+  const current: TabKey = allowed.some((n) => n.key === tab) ? tab : allowed[0].key;
 
   useEffect(() => {
-    if (!allowed.some((n) => n.key === tab)) setTab(allowed[0].key);
-  }, [role]);
+    if (current !== tab) setTab(current);
+  }, [current, tab]);
+
+  const select = (k: TabKey) => {
+    setTab(k);
+    setMenuOpen(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50">
-      <RoleSwitcherBar />
+    <div className="min-h-screen flex flex-col bg-gradient-to-b from-slate-50 to-slate-100/60">
+      <RoleSwitcherBar onMenu={() => setMenuOpen(true)} />
       <Toasts />
 
-      <div className="flex-1 flex max-w-[1400px] w-full mx-auto px-4 sm:px-6 py-6 gap-6">
-        <nav className="w-52 shrink-0 space-y-1" aria-label="Main">
-          {allowed.map((item) => (
-            <button
-              key={item.key}
-              onClick={() => setTab(item.key)}
-              aria-current={tab === item.key ? 'page' : undefined}
-              className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium transition ${
-                tab === item.key ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-600 hover:bg-white hover:text-slate-900'
-              }`}
-            >
-              {item.icon}
-              {item.label(role)}
-            </button>
-          ))}
-        </nav>
+      {/* Navigation mobile: tiroir */}
+      {menuOpen && (
+        <div className="lg:hidden fixed inset-0 z-40" role="dialog" aria-modal="true">
+          <div className="absolute inset-0 bg-slate-900/40 backdrop-blur-sm animate-fade-in" onClick={() => setMenuOpen(false)} />
+          <aside className="absolute inset-y-0 left-0 w-72 max-w-[85vw] bg-slate-50 p-4 shadow-2xl animate-slide-in flex flex-col gap-4">
+            <div className="flex items-center justify-between">
+              <img src="/klx_logo.jpeg" alt="KLx — Crédit Agricole Group" className="h-8 w-auto" />
+              <button onClick={() => setMenuOpen(false)} className="p-2 rounded-xl hover:bg-slate-200/60" aria-label="Close navigation">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <NavList items={allowed} current={current} role={role} onSelect={select} />
+            <SessionCard />
+          </aside>
+        </div>
+      )}
 
-        <main className="flex-1 min-w-0">
-          {tab === 'dashboard' && <DashboardPage />}
-          {tab === 'mylearning' && <MyLearningPage />}
-          {tab === 'catalogue' && <CataloguePage />}
-          {tab === 'approvals' && <ApprovalsPage />}
-          {tab === 'admin' && <IfcamAdminPage />}
-          {tab === 'notifications' && <NotificationsPage />}
+      <div className="flex-1 flex max-w-[1440px] w-full mx-auto px-3 sm:px-6 py-5 sm:py-7 gap-6">
+        <aside className="hidden lg:flex w-60 shrink-0 flex-col gap-4">
+          <div className="sticky top-24 space-y-4">
+            <NavList items={allowed} current={current} role={role} onSelect={select} />
+            <SessionCard />
+          </div>
+        </aside>
+
+        <main className="flex-1 min-w-0 pb-24">
+          <div key={`${current}-${role}`} className="animate-fade-in">
+            {current === 'dashboard' && <DashboardPage />}
+            {current === 'mylearning' && <MyLearningPage />}
+            {current === 'catalogue' && <CataloguePage />}
+            {current === 'approvals' && <ApprovalsPage />}
+            {current === 'admin' && <IfcamAdminPage />}
+            {current === 'notifications' && <NotificationsPage />}
+          </div>
         </main>
       </div>
 

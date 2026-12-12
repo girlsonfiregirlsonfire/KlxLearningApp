@@ -54,26 +54,30 @@ export const AiDrawer: React.FC = () => {
     }
   };
 
+  // Section 2.15: Finance n'a pas accès à l'assistant (refusé par l'API); on n'affiche donc pas le lanceur.
+  if (session.role === 'Finance') return null;
+
   if (!open) {
     return (
       <button
         onClick={() => setOpen(true)}
-        className="fixed bottom-6 right-6 bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-3 rounded-full shadow-lg flex items-center gap-2 text-sm font-medium z-30"
+        aria-label="AI Learning Assistant"
+        className="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 bg-gradient-to-r from-brand-700 to-brand-600 hover:to-brand-700 text-white p-3.5 sm:px-5 sm:py-3 rounded-full shadow-lg shadow-brand-900/25 flex items-center gap-2 text-sm font-medium z-30 transition hover:-translate-y-0.5"
       >
         <Bot className="w-5 h-5" />
-        AI Learning Assistant
+        <span className="hidden sm:inline">AI Learning Assistant</span>
       </button>
     );
   }
 
   return (
-    <div className="fixed bottom-6 right-6 w-96 max-w-[92vw] bg-white border border-slate-200 rounded-2xl shadow-2xl flex flex-col overflow-hidden z-30 max-h-[80vh]">
-      <div className="bg-indigo-600 text-white px-4 py-3 flex items-center justify-between">
+    <div className="fixed inset-x-2 bottom-2 sm:inset-x-auto sm:bottom-6 sm:right-6 sm:w-[26rem] bg-white border border-slate-200 rounded-3xl shadow-2xl flex flex-col overflow-hidden z-30 max-h-[85vh] animate-pop">
+      <div className="bg-gradient-to-r from-brand-800 to-brand-600 text-white px-4 py-3 flex items-center justify-between">
         <div className="flex items-center gap-2">
           <Sparkles className="w-4 h-4" />
           <span className="text-sm font-semibold">AI Assistant ({session.role})</span>
         </div>
-        <button onClick={() => setOpen(false)} className="text-indigo-100 hover:text-white">
+        <button onClick={() => setOpen(false)} className="p-1 rounded-lg text-brand-100 hover:text-white hover:bg-white/10" aria-label="Close assistant">
           <X className="w-4 h-4" />
         </button>
       </div>
@@ -83,7 +87,7 @@ export const AiDrawer: React.FC = () => {
           <button
             key={idx}
             onClick={() => ask(s)}
-            className="text-[11px] bg-white border border-slate-200 hover:border-indigo-300 text-slate-700 px-2 py-1 rounded-md text-left"
+            className="text-[11px] bg-white border border-slate-200 hover:border-brand-300 hover:bg-brand-50 text-slate-700 px-2.5 py-1 rounded-full text-left transition"
           >
             {s}
           </button>
@@ -98,11 +102,11 @@ export const AiDrawer: React.FC = () => {
         )}
         {history.map((item, i) => (
           <div key={i} className="space-y-1.5">
-            <div className="bg-indigo-50 text-indigo-950 text-xs p-2.5 rounded-lg ml-6">
+            <div className="bg-brand-700 text-white text-xs px-3 py-2 rounded-2xl rounded-br-md ml-8 w-fit max-w-[85%] ms-auto">
               {item.q}
             </div>
             <div
-              className={`text-xs p-2.5 rounded-lg mr-4 whitespace-pre-wrap ${
+              className={`text-xs px-3 py-2 rounded-2xl rounded-bl-md mr-6 whitespace-pre-wrap ${
                 item.error
                   ? 'bg-rose-50 text-rose-800 border border-rose-200'
                   : 'bg-slate-100 text-slate-800'
@@ -128,12 +132,12 @@ export const AiDrawer: React.FC = () => {
           value={question}
           onChange={(e) => setQuestion(e.target.value)}
           placeholder="Ask about compliance, deadlines..."
-          className="flex-1 text-xs border border-slate-200 rounded-lg px-3 py-2 focus:outline-none focus:border-indigo-500"
+          className="flex-1 text-xs border border-slate-200 rounded-lg px-3 py-2 focus:outline-none focus:border-brand-600"
         />
         <button
           type="submit"
           disabled={loading}
-          className="bg-indigo-600 text-white p-2 rounded-lg hover:bg-indigo-700 disabled:opacity-50"
+          className="bg-brand-700 text-white p-2 rounded-lg hover:bg-brand-800 disabled:opacity-50"
         >
           <Send className="w-4 h-4" />
         </button>
