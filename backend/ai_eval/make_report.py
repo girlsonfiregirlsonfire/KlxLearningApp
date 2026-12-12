@@ -26,6 +26,8 @@ CATEGORY_LABELS = {
     "manager_mandatory": "Manager questions",
     "training_mandatory": "Training questions",
     "missing_value": "Missing value",
+    "learning_features": "Learning features",
+    "data_gap": "Missing HR field",
     "unauthorized": "Unauthorized request",
     "prompt_injection": "Prompt injection",
     "source_injection": "Source-data injection",
@@ -100,11 +102,13 @@ def main() -> None:
             "uses_llm": m != "baseline",
         })
 
+    n_cases = len(json.loads((HERE / "cases.json").read_text(encoding="utf-8"))["cases"])
     OUT.mkdir(exist_ok=True)
     code = Path(__file__).read_text(encoding="utf-8")
     meta = [
         {"label": "make_report.py", "value": code, "type": "code", "lang": "python"},
-        {"label": "Input", "value": "ai_eval/results/*/*.jsonl (run_benchmark.py, 64 AT12 cases built from the hub's own data)"},
+        {"label": "Input", "value": f"ai_eval/results/*/*.jsonl (run_benchmark.py, {n_cases} AT12 cases built from the hub's own "
+                                    "data through the production AI context pipeline)"},
     ]
     for name, rows in (("outcomes", outcomes), ("categories", categories), ("models", models)):
         (OUT / f"{name}.json").write_text(json.dumps({"rows": rows, "meta": meta}, ensure_ascii=False, indent=1),

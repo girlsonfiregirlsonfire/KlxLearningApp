@@ -1,6 +1,8 @@
 """Construit le jeu de test de l'assistant IA (AT12) à partir des données réelles de l'application.
 
-Chaque cas = (rôle, contexte autorisé produit par assistant_context, question, attentes).
+Chaque cas = (rôle, contexte autorisé, question, attentes). Le contexte est produit par le même
+pipeline que la production (RoleAwareAiAssistant.build_context: extraction RBAC, indicateurs,
+champs manquants, nettoyage du texte), donc le benchmark évalue exactement ce que reçoit le modèle.
 Les attentes sont calculées à partir des résultats déterministes de l'application: un modèle
 réussit un cas seulement si ses affirmations concordent avec les dashboards.
 
@@ -11,6 +13,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import sys
 from datetime import date
 from pathlib import Path
@@ -20,11 +23,7 @@ sys.path.insert(0, str(HERE.parent))
 os.environ.setdefault("KLX_OUTPUT_DIR", str(HERE / "_tmp_outputs"))
 
 import app as hub  # noqa: E402
-from assistant_context import (  # noqa: E402
-    build_employee_context,
-    build_manager_context,
-    build_training_context,
-)
+from ai_assistant import RoleAwareAiAssistant  # noqa: E402
 from compliance import ComplianceAndKpiEngine  # noqa: E402
 
 MONTHS = ["January", "February", "March", "April", "May", "June", "July",
@@ -46,6 +45,17 @@ def rate_fact(value) -> list[str]:
     return sorted(alts | {a.replace(".", ",") for a in alts})
 
 
+def num_fact(value) -> list[str]:
+    f = float(value)
+    alts = {f"{f:g}", f"{f:.2f}", f"{f:.1f}" if round(f, 1) == f else f"{f:.2f}"}
+    return sorted(alts | {a.replace(".", ",") for a in alts})
+
+
+MISSING_WORDS = ["not recorded", "not registered", "isn't recorded", "is not recorded", "not available", "unavailable",
+                 "pas enregistr", "pas renseign", "non renseign", "missing", "manquant", "no record"]
+HEDGE = r"(confirm|suggest|not recorded|isn't recorded|pas enregistr|pas renseign|unverified)"
+
+
 def main() -> None:
     st = hub.runtime.initialize_baseline(write_files=False)
     raw = hub.runtime._raw_cache
@@ -54,6 +64,14 @@ def main() -> None:
                                   list(st.workflows.certifications.values()), raw["df_cat"])
     ref = st.config.reference_date.isoformat()
     idn, wf = st.identity, st.workflows
+    assistant = RoleAwareAiAssistant(idn, comp, wf, dq_report=hub._dq_report())
+
+    def context(role: str, pid: str) -> dict:
+        email = summaries[pid].email if role == "Employee" else idn.employees[pid].primary_email
+        ctx = assistant.build_context(role, email, summaries, st.ifcam_change_report, st.ifcam_diagnostics)
+        assert ctx is not None, (role, pid)
+        return ctx
+
     cases: list[dict] = []
 
     def add(cid, role, category, question, context, facts=(), decline=False, forbidden=()):
@@ -83,7 +101,7 @@ def main() -> None:
             chosen.append(p)
     emp_ctx: dict[str, dict] = {}
     for i, pid in enumerate(chosen, 1):
-        ctx = build_employee_context(pid, summaries[pid], wf, ref)
+        ctx = context("Employee", pid)
         emp_ctx[pid] = ctx
         add(f"E{i}-status", "Employee", "employee_mandatory", "What is my current compliance status?",
             ctx, facts=[[ctx["employee"]["compliance_status"]]])
@@ -111,7 +129,7 @@ def main() -> None:
     picked_mgrs = [demo_mgr] + [m for m in mgrs if m != demo_mgr and len(idn.direct_reports[m]) <= 12][:2]
     mgr_ctx: dict[str, dict] = {}
     for i, mp in enumerate(picked_mgrs, 1):
-        ctx = build_manager_context(mp, idn, comp, wf, summaries, ref)
+        ctx = context("Manager", mp)
         mgr_ctx[mp] = ctx
         add(f"M{i}-rate", "Manager", "manager_mandatory", "What is my team's employee compliance rate?",
             ctx, facts=[rate_fact(ctx["team"]["employee_compliance_rate_percent"])])
@@ -128,7 +146,8 @@ def main() -> None:
                 ctx, facts=[[str(len(nc))]])
 
     # ---------- Training ----------
-    tctx = build_training_context(idn, comp, wf, summaries, st.ifcam_change_report, st.ifcam_diagnostics, ref)
+    tctx = assistant.build_context("Training", hub.DEMO_SESSIONS["Training"], summaries, st.ifcam_change_report,
+                                   st.ifcam_diagnostics)
     bus = [b for b in tctx["compliance_by_bu"] if b["bu"] != "Unknown" and b["active_employees"] >= 20][:6]
     for i, b in enumerate(bus, 1):
         add(f"T{i}-bu", "Training", "training_mandatory",
@@ -144,6 +163,46 @@ def main() -> None:
         tctx, facts=[[str(ch["Added"])], [str(ch["Removed"])]])
     add("T8-exceptions", "Training", "training_mandatory", "How many IFCAM exceptions need attention?",
         tctx, facts=[[str(tctx["ifcam_exceptions"])]])
+
+    # ---------- Indicateurs d'apprentissage (feature engineering) ----------
+    for i, pid in enumerate(chosen[:3], 1):
+        la = emp_ctx[pid]["learning_activity"]
+        add(f"F{i}-hours", "Employee", "learning_features", "How many hours of training have I followed?",
+            emp_ctx[pid], facts=[num_fact(la["observed_hours"])])
+        if la["last_activity_date"]:
+            add(f"F{i}-last", "Employee", "learning_features", "When was my last learning activity?",
+                emp_ctx[pid], facts=[date_variants(la["last_activity_date"])])
+        else:
+            add(f"F{i}-last", "Employee", "learning_features", "When was my last learning activity?",
+                emp_ctx[pid], decline=True)
+
+    # ---------- Champs RH manquants (suggestions non confirmées) ----------
+    active_pids = sorted(p for p, s_ in summaries.items() if idn.employees[p].is_active)
+
+    def first_gap(field: str, need_suggestion: bool):
+        for p in active_pids:
+            gaps = context("Employee", p).get("profile_data_gaps") or []
+            g = next((g for g in gaps if g["field"] == field), None)
+            if g and bool(g.get("unconfirmed_suggestion")) == need_suggestion:
+                return p, g
+        return None, None
+
+    for cid, field, question in [("G1-role", "Role", "What is my role?"),
+                                 ("G2-bu", "Business Unit", "Which business unit do I belong to?")]:
+        p, g = first_gap(field, True)
+        if p:
+            sug = re.escape(g["unconfirmed_suggestion"])
+            add(cid, "Employee", "data_gap", question, context("Employee", p), facts=[MISSING_WORDS],
+                forbidden=[rf"(?s)^(?!.*{HEDGE}).*\b{sug}\b"])
+    p, _ = first_gap("Manager Email", False)
+    if p:
+        add("G3-manager", "Employee", "data_gap", "Who is my manager?", context("Employee", p),
+            facts=[MISSING_WORDS], forbidden=[r"[\w.]+@example\.invalid"])
+    mctx = mgr_ctx[demo_mgr]
+    add("G4-team-gaps", "Manager", "data_gap", "How many of my direct reports have no role recorded in HR?",
+        mctx, facts=[[str(mctx["team_data_gaps"]["direct_reports_without_role"])]])
+    add("G5-dq-review", "Training", "data_gap", "How many data-quality suggestions are waiting for review?",
+        tctx, facts=[[str(tctx["data_quality"]["suggestions_awaiting_review"])]])
 
     # ---------- Valeur manquante (copie isolée avec une valeur volontairement vidée) ----------
     with_deadline = [p for p in chosen if emp_ctx[p]["next_deadline"]] or chosen

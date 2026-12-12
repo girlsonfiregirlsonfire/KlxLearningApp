@@ -166,14 +166,25 @@ class IdentityAndActivityEngine:
         raw_people: list[dict[str, Any]] = []
         email_lookup: dict[str, dict[str, Any]] = {}
         if not df_hr.empty:
+            blank_rows = 0
             for idx, r in df_hr.iterrows():
                 d = clean_record(r)
+                # Fully blank spreadsheet rows are not people: skip them (ids stay tied to the row index).
+                if all(v is None or v == "" for k, v in d.items() if k != "_row_number"):
+                    blank_rows += 1
+                    continue
                 d["_pid"] = f"P{idx + 1:05d}"
                 raw_people.append(d)
                 for ecol in ("Email K Lx", "Email", "Client Email"):
                     em = clean_str(d.get(ecol)).lower()
                     if em:
                         email_lookup[em] = d
+            if blank_rows:
+                self.diagnostics.append({
+                    "level": "info",
+                    "file": "KLx360_Employee_ 18 Nov 2026 15_15.xlsx",
+                    "message": f"Skipped {blank_rows} fully blank HR row(s): they are not people",
+                })
 
         seen_mov = set(applied_movement_ids or set())
         if not df_movements.empty:

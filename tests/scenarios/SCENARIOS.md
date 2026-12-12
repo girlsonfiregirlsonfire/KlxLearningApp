@@ -1,6 +1,6 @@
 # Scénarios de test — KLX Learning Hub
 
-15 scénarios de bout en bout pour vérifier que l'application fonctionne correctement. Chacun suit un
+16 scénarios de bout en bout pour vérifier que l'application fonctionne correctement. Chacun suit un
 parcours métier complet, avec plusieurs rôles quand il le faut, et liste les résultats attendus.
 Ils complètent les tests d'acceptation AT01–AT17 (`tests/test_acceptance.py`), qui suivent le
 document de spécification cas par cas.
@@ -12,7 +12,7 @@ document de spécification cas par cas.
 cd backend && ../.venv/bin/python -m uvicorn app:app --port 8000
 
 # 2. Lancer les scénarios (terminal 2, depuis la racine du projet)
-.venv/bin/python tests/scenarios/run_scenarios.py              # les 15 scénarios
+.venv/bin/python tests/scenarios/run_scenarios.py              # les 16 scénarios
 .venv/bin/python tests/scenarios/run_scenarios.py --only S04 S08
 ```
 
@@ -275,9 +275,29 @@ ajoutez `?isolated=true` à chaque appel. `POST /api/snapshot/restore` revient a
 
 ---
 
+## S16 — Qualité des données et contexte IA
+
+**Rôles :** Training, Employee, Manager · **Spécification :** FD 3.3, 3.6, 3.7 (valeurs manquantes jamais inventées), AT12
+
+1. En Training, lire les KPI, puis ouvrir le rapport qualité (`GET /api/data-quality`).
+2. Relire les KPI.
+3. En Employee, poser une question à l'assistant IA ; en Training aussi.
+4. En Manager, ouvrir le rapport qualité.
+
+**Attendu :**
+- le rapport indique que les suggestions ne sont jamais appliquées aux calculs ;
+- la règle « date d'entrée depuis l'historique » est rejetée (précision 19,8 %) et ne propose rien ;
+- chaque règle active retrouve au moins 90 % des valeurs déjà connues ;
+- les KPI sont identiques avant et après ;
+- le contexte IA de l'employé contient ses indicateurs (22,48 h observées) et ses champs RH manquants ;
+- le contexte IA Training ne contient que des comptes (1049 suggestions en attente), aucune valeur suggérée ;
+- 4 → 403.
+
+---
+
 ## Dernière exécution
 
-15 scénarios sur 15 réussis, soit 71 vérifications sur 71 (le 2026-12-12, environ 35 s, assistant IA :
-Claude Haiku 5.5). Les valeurs attendues ci-dessus (9 obligations, 56 rapports, 1,82 %, 159 → 308,
+16 scénarios sur 16 réussis, soit 78 vérifications sur 78 (le 2026-12-12, environ 31 s, sur un serveur
+de test sans appel au modèle IA). Les valeurs attendues ci-dessus (9 obligations, 56 rapports, 1,82 %, 159 → 308,
 128 / 25 / 2007) correspondent aux données fournies et à la date de référence 2026-12-10. Elles
 changeront si les données changent.

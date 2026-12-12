@@ -18,6 +18,7 @@ dist/
 backend/ai_eval/_tmp_outputs/
 *.log
 !backend/ai_eval/results/*.log
+!backend/ai_eval/results_v1/*.log
 .DS_Store
 .vscode/
 .idea/

@@ -1,10 +1,10 @@
 # KLX Learning Hub — Test execution report (AT01–AT17)
 
-- Executed: 2026-12-12 06:04 UTC
+- Executed: 2026-12-12 10:59 UTC
 - Specification: KLX_Learning_Hub_Functional_Design_V4.0, section 2 (Given / When / Then quoted below)
 - Environment: each test runs on a fresh isolated copy of the initialized baseline snapshot (FD section 4.1); baseline outputs are never edited
 - Reference date: 2026-12-10 unless a test changes it on its isolated copy
-- Result: **17/17 acceptance cases passed**, 28/28 automated tests passed
+- Result: **17/17 acceptance cases passed**, 45/45 automated tests passed
 - How to reproduce: `.venv/bin/python -m pytest tests` from the project root (this file is regenerated)
 
 ## Summary
@@ -51,7 +51,7 @@
 
 | Test | Actor / role | Result | What it checks | Observed evidence |
 |---|---|---|---|---|
-| `test_at02_provider_import_is_idempotent_and_normalized` | Training | **PASS** | Importing the three provider extracts twice adds no duplicate activity; Pluralsight progress is on 0–100; missing hours remain missing; unmatched learners are kept in diagnostics. | 4730 activities after re-import (no duplicates); 67 Pluralsight rows normalized; 33 identity diagnostics retained |
+| `test_at02_provider_import_is_idempotent_and_normalized` | Training | **PASS** | Importing the three provider extracts twice adds no duplicate activity; Pluralsight progress is on 0–100; missing hours remain missing; unmatched learners are kept in diagnostics. | 4730 activities after re-import (no duplicates); 67 Pluralsight rows normalized; 34 identity diagnostics retained |
 
 *Not covered or limits:* IFCAM minutes-to-hours conversion, LinkedIn viewed hours and the absence of name-only identity matching are implemented but not asserted one by one; idempotency, Pluralsight scaling, missing hours and identity diagnostics are.
 
@@ -215,7 +215,7 @@
 
 | Test | Actor / role | Result | What it checks | Observed evidence |
 |---|---|---|---|---|
-| `test_at14_audit_trail_and_scoped_exports` | Training, Manager, Employee | **PASS** | The audit trail keeps actor, time and before/after details; exports are restricted to the user's scope and avoid unnecessary personal data. | UPDATE_CONFIG by pedro.almeida.luar.00030@example.invalid at 2026-12-12T06:03:59.948771Z with before/after; Manager export 56 rows without names/emails |
+| `test_at14_audit_trail_and_scoped_exports` | Training, Manager, Employee | **PASS** | The audit trail keeps actor, time and before/after details; exports are restricted to the user's scope and avoid unnecessary personal data. | UPDATE_CONFIG by pedro.almeida.luar.00030@example.invalid at 2026-12-12T10:59:25.602982Z with before/after; Manager export 56 rows without names/emails |
 | `test_at14_trace_directory_field_to_sources` | Training, Manager | **PASS** | A directory field is traced to its previous value, the HR source row (file and row number) and the movement that changed it; only Training may trace. | I9000278 Code X000045 → K000045: HR row 46 of KLx360_Employee_ 18 Nov 2026 15_15.xlsx, movement M002 Internalization (applied) |
 
 *Not covered or limits:* Tracing a KPI to its contributing records is available through the per-BU and per-employee breakdowns and the compliance export, not through a dedicated record-level drill-down.

@@ -1,4 +1,5 @@
 import React, { useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { CheckCircle2, X, XCircle } from 'lucide-react';
 import { Rate } from '../types/api';
 import { useSession } from '../context/SessionContext';
@@ -130,7 +131,8 @@ export const Modal: React.FC<{ title: React.ReactNode; onClose: () => void; chil
       document.body.style.overflow = prev;
     };
   }, [onClose]);
-  return (
+  // Rendered in <body>: an animated (transformed) page wrapper would otherwise trap position:fixed.
+  return createPortal(
     <div
       className="fixed inset-0 z-40 bg-slate-900/50 backdrop-blur-sm flex items-end sm:items-start justify-center sm:p-4 overflow-y-auto animate-fade-in"
       onClick={onClose}
@@ -149,7 +151,8 @@ export const Modal: React.FC<{ title: React.ReactNode; onClose: () => void; chil
         </div>
         <div className="p-4 sm:p-5">{children}</div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };
 

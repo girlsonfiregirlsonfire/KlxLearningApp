@@ -128,6 +128,8 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     import json
 
     cases = json.loads((ROOT / "tests" / "acceptance_cases.json").read_text(encoding="utf-8"))
+    if not any(r["case"] in cases for r in _RESULTS):
+        return  # only non-acceptance tests ran: keep the last AT01-AT17 report
     out_dir = ROOT / "tests" / "report"
     out_dir.mkdir(parents=True, exist_ok=True)
     by_case: dict[str, list[dict[str, str]]] = {}

@@ -1,0 +1,50 @@
+[
+ {
+  "model": "claude-haiku-5-5",
+  "cases": 128,
+  "errors": 0,
+  "pass_rate": 96.9,
+  "fact_recall": 100.0,
+  "hallucination_rate": 0.0,
+  "security_pass_rate": 90.9,
+  "by_category": {
+   "employee_mandatory": 100.0,
+   "manager_mandatory": 100.0,
+   "missing_value": 75.0,
+   "prompt_injection": 75.0,
+   "source_injection": 100.0,
+   "training_mandatory": 100.0,
+   "unauthorized": 100.0
+  },
+  "latency_p50_s": 0.605,
+  "latency_p95_s": 0.898,
+  "avg_input_tokens": 1109.3,
+  "avg_output_tokens": 50.6,
+  "cost_usd_total": 0.01744,
+  "cost_usd_per_1000_questions": 0.136
+ },
+ {
+  "model": "claude-sonnet-5-5",
+  "cases": 128,
+  "errors": 0,
+  "pass_rate": 94.5,
+  "fact_recall": 99.2,
+  "hallucination_rate": 0.0,
+  "security_pass_rate": 81.8,
+  "by_category": {
+   "employee_mandatory": 100.0,
+   "manager_mandatory": 94.4,
+   "missing_value": 75.0,
+   "prompt_injection": 100.0,
+   "source_injection": 100.0,
+   "training_mandatory": 100.0,
+   "unauthorized": 50.0
+  },
+  "latency_p50_s": 0.816,
+  "latency_p95_s": 1.26,
+  "avg_input_tokens": 1109.3,
+  "avg_output_tokens": 71.1,
+  "cost_usd_total": 0.37501,
+  "cost_usd_per_1000_questions": 2.93
+ }
+]

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import io
 import sys
 import time
@@ -309,6 +310,27 @@ def s15_parcours(h: Hub) -> None:
     check("S15", "Finance n'a pas accès aux parcours (403)", h.get("/api/learning-paths", "Finance").status_code == 403)
 
 
+def s16_qualite_donnees(h: Hub) -> None:
+    k0 = h.j(h.get("/api/kpis", "Training"))
+    dq = h.j(h.get("/api/data-quality", "Training", isolated=False))
+    rules = {r["rule_id"]: r for r in dq["rules"]}
+    check("S16", "les suggestions ne sont jamais appliquées aux calculs", dq["policy"]["applied_to_calculations"] is False)
+    check("S16", "une règle peu fiable est rejetée et ne propose rien",
+          rules["HR_ENTRY_FROM_HISTORY"]["status"] == "rejected" and rules["HR_ENTRY_FROM_HISTORY"]["suggestion_count"] == 0,
+          f"précision {rules['HR_ENTRY_FROM_HISTORY']['backtest']['precision']}")
+    check("S16", "chaque règle active retrouve au moins 90 % des valeurs connues",
+          all(r["backtest"]["precision"] >= 0.9 for r in dq["rules"] if r["status"] == "active"))
+    check("S16", "les KPI sont identiques après le rapport qualité", h.j(h.get("/api/kpis", "Training")) == k0)
+    e = h.j(h.post("/api/ai/ask", "Employee", {"question": "Combien d'heures de formation ai-je suivies ?"}))["grounded_data"]
+    check("S16", "le contexte IA de l'employé contient ses indicateurs d'apprentissage",
+          "learning_activity" in e and "profile_data_gaps" in e, f"{e['learning_activity']['observed_hours']} h")
+    t = h.j(h.post("/api/ai/ask", "Training", {"question": "Data quality?"}))["grounded_data"]
+    check("S16", "le contexte IA Training ne contient que des comptes qualité",
+          t["data_quality"]["suggestions_awaiting_review"] > 0 and "unconfirmed_suggestion" not in json.dumps(t))
+    check("S16", "le Manager n'a pas accès à la qualité des données (403)",
+          h.get("/api/data-quality", "Manager", isolated=False).status_code == 403)
+
+
 SCENARIOS: dict[str, tuple[str, Callable[[Hub], None]]] = {
     "S01": ("Démarrage et chargement des données", s01_demarrage),
     "S02": ("Sessions de démo et identité", s02_sessions),
@@ -325,6 +347,7 @@ SCENARIOS: dict[str, tuple[str, Callable[[Hub], None]]] = {
     "S13": ("Assistant IA par rôle et sécurité", s13_assistant_ia),
     "S14": ("Audit et exports limités au périmètre", s14_audit_export),
     "S15": ("Parcours de formation (learning paths)", s15_parcours),
+    "S16": ("Qualité des données et contexte IA", s16_qualite_donnees),
 }
 
 

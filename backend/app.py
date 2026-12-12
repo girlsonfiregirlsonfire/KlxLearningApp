@@ -19,6 +19,7 @@ from pydantic import BaseModel
 
 from ai_assistant import RoleAwareAiAssistant
 from compliance import BusinessRulesConfig, ComplianceAndKpiEngine
+import data_quality as dq
 from identity import IdentityAndActivityEngine
 from ifcam_sync import IfcamSyncEngine, clean_str, write_ifcam_outputs
 from persistence import StateStore
@@ -1341,7 +1342,7 @@ def ai_ask(
         list(st.workflows.certifications.values()),
         raw["df_cat"],
     )
-    assistant = RoleAwareAiAssistant(st.identity, comp_engine, st.workflows)
+    assistant = RoleAwareAiAssistant(st.identity, comp_engine, st.workflows, dq_report=_dq_report())
     res = assistant.answer_question(
         session_role=r,
         session_email=em,
@@ -1392,6 +1393,110 @@ def list_audit(session: Session = Depends(current_session), isolated: bool = Que
 
         events = [e for e in events if _visible(e)]
     return {"count": len(events), "items": [e.__dict__ for e in events[-100:]]}
+
+
+_DQ_CACHE: dict[str, Any] = {}
+
+
+def _dq_report() -> dict[str, Any]:
+    """Data-quality report on the supplied sources. Sources are read-only, so it is cached per load."""
+    raw = runtime._raw_cache or runtime._load_all_sources()
+    if _DQ_CACHE.get("raw_id") != id(raw):
+        st = runtime._require_state(isolated=False)
+        _DQ_CACHE.clear()
+        _DQ_CACHE.update(raw_id=id(raw), report=dq.build_report(raw, st.config.reference_date))
+    return _DQ_CACHE["report"]
+
+
+def _csv_response(rows: list[dict[str, Any]], cols: list[str], filename: str) -> StreamingResponse:
+    buf = io.StringIO()
+    buf.write("\ufeff")
+    w = csv.DictWriter(buf, fieldnames=cols, delimiter=",", lineterminator="\r\n", extrasaction="ignore")
+    w.writeheader()
+    for r in rows:
+        w.writerow({c: ("" if r.get(c) is None else r.get(c)) for c in cols})
+    buf.seek(0)
+    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv; charset=utf-8",
+                             headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@app.get("/api/data-quality")
+def data_quality_summary(
+    session: Session = Depends(current_session),
+    anomaly_limit: int = Query(200, ge=0, le=5000),
+) -> dict[str, Any]:
+    """Profiling, anomalies, validated suggestion rules and protected fields (Training only).
+    Read-only: nothing here changes compliance, KPIs, IFCAM or RBAC."""
+    require_role(session, "Training")
+    rep = _dq_report()
+    prof = rep["profile"]
+    datasets: dict[str, dict[str, Any]] = {}
+    for p in prof:
+        d = datasets.setdefault(p["dataset"], {"dataset": p["dataset"], "label": p["dataset_label"], "rows": p["rows"],
+                                                "columns": 0, "cells": 0, "empty_cells": 0, "not_supplied": 0, "partial": 0})
+        d["columns"] += 1
+        d["cells"] += p["rows"]
+        d["empty_cells"] += p["empty"]
+        d["not_supplied"] += p["status"] == "not_supplied"
+        d["partial"] += p["status"] == "partial"
+    for d in datasets.values():
+        d["completeness"] = round(1 - d["empty_cells"] / d["cells"], 4) if d["cells"] else None
+    return {
+        "reference_date": rep["reference_date"],
+        "policy": rep["policy"],
+        "datasets": sorted(datasets.values(), key=lambda d: d["completeness"] or 0),
+        "columns": [p for p in prof if p["status"] != "complete"],
+        "anomaly_counts": rep["anomaly_counts"],
+        "anomalies": rep["anomalies"][:anomaly_limit],
+        "anomaly_total": len(rep["anomalies"]),
+        "rules": [r.to_dict() for r in rep["rules"]],
+        "protected": rep["protected"],
+        "features_doc": dq.FEATURE_DOC,
+    }
+
+
+@app.get("/api/data-quality/suggestions")
+def data_quality_suggestions(
+    session: Session = Depends(current_session),
+    rule_id: str | None = Query(None),
+    limit: int = Query(200, ge=1, le=5000),
+) -> dict[str, Any]:
+    require_role(session, "Training")
+    rules = [r for r in _dq_report()["rules"] if r.status == "active" and (not rule_id or r.rule_id == rule_id)]
+    if rule_id and not rules:
+        raise HTTPException(status_code=404, detail="Unknown or inactive rule")
+    items = [dict(s.__dict__, rule_id=r.rule_id) for r in rules for s in r.suggestions]
+    return {"count": len(items), "items": items[:limit], "applied_to_calculations": False}
+
+
+@app.get("/api/data-quality/export/{kind}")
+def data_quality_export(
+    kind: str,
+    session: Session = Depends(current_session),
+    dataset: str | None = Query(None),
+    isolated: bool = Query(False),
+) -> StreamingResponse:
+    require_role(session, "Training")
+    rep = _dq_report()
+    if kind == "suggestions.csv":
+        items = [dict(s.__dict__, rule_id=r.rule_id) for r in rep["rules"] if r.status == "active" for s in r.suggestions]
+        return _csv_response(items, ["rule_id", "dataset", "source_row", "record", "column", "suggested", "confidence", "evidence"], "data_quality_suggestions.csv")
+    if kind == "anomalies.csv":
+        return _csv_response(rep["anomalies"], ["dataset_label", "source_row", "column", "kind", "severity", "value", "message"], "data_quality_anomalies.csv")
+    if kind == "profile.csv":
+        return _csv_response(rep["profile"], ["dataset_label", "column", "rows", "empty", "empty_rate", "status"], "data_quality_profile.csv")
+    if kind == "features.csv":
+        st = runtime._require_state(isolated=isolated)
+        _, summaries = _compute_summaries(st)
+        rows = dq.build_features(st.identity, summaries, st.config.reference_date)
+        return _csv_response(rows, list(rows[0].keys()) if rows else ["person_id"], "employee_features.csv")
+    if kind == "cleaned.csv":
+        raw = runtime._raw_cache or runtime._load_all_sources()
+        if not dataset or dataset not in dq.DATASET_LABELS or not isinstance(raw.get(dataset), dq.pd.DataFrame):
+            raise HTTPException(status_code=400, detail="dataset must be one of: " + ", ".join(sorted(dq.DATASET_LABELS)))
+        df, _ = dq.cleaned_with_suggestions(raw, dataset, rep["rules"])
+        return _csv_response(df.to_dict("records"), list(df.columns), f"{dataset.removeprefix('df_')}_cleaned.csv")
+    raise HTTPException(status_code=404, detail="Unknown data-quality export")
 
 
 @app.get("/api/export/compliance.csv")
@@ -1456,7 +1561,7 @@ def ai_suggest_catalogue(
         list(st.workflows.certifications.values()),
         raw["df_cat"],
     )
-    assistant = RoleAwareAiAssistant(st.identity, comp_engine, st.workflows)
+    assistant = RoleAwareAiAssistant(st.identity, comp_engine, st.workflows, dq_report=_dq_report())
     res = assistant.recommend_catalogue_with_ai(
         session_role=r,
         session_email=em,
