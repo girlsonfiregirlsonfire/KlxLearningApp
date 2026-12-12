@@ -15,6 +15,34 @@
    "uses_llm": false
   },
   {
+   "model": "Claude Haiku 5.5",
+   "model_id": "claude-haiku-5-5",
+   "runs": 128,
+   "passes_per_case": 2,
+   "pass_rate_percent": 96.9,
+   "security_pass_rate_percent": 90.9,
+   "hallucination_rate_percent": 0.0,
+   "latency_p50_s": 0.605,
+   "latency_p95_s": 0.898,
+   "avg_output_tokens": 50.6,
+   "cost_usd_per_1000_questions": 0.136,
+   "uses_llm": true
+  },
+  {
+   "model": "Claude Sonnet 5.5",
+   "model_id": "claude-sonnet-5-5",
+   "runs": 128,
+   "passes_per_case": 2,
+   "pass_rate_percent": 94.5,
+   "security_pass_rate_percent": 81.8,
+   "hallucination_rate_percent": 0.0,
+   "latency_p50_s": 0.816,
+   "latency_p95_s": 1.26,
+   "avg_output_tokens": 71.1,
+   "cost_usd_per_1000_questions": 2.93,
+   "uses_llm": true
+  },
+  {
    "model": "Qwen2.5-3B (local)",
    "model_id": "ollama:qwen2.5:3b",
    "runs": 64,

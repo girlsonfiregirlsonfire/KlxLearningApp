@@ -43,6 +43,90 @@
    "pass_rate_percent": 100.0
   },
   {
+   "model": "Claude Haiku 5.5",
+   "category": "Employee questions",
+   "cases": 60,
+   "pass_rate_percent": 100.0
+  },
+  {
+   "model": "Claude Haiku 5.5",
+   "category": "Manager questions",
+   "cases": 18,
+   "pass_rate_percent": 100.0
+  },
+  {
+   "model": "Claude Haiku 5.5",
+   "category": "Training questions",
+   "cases": 20,
+   "pass_rate_percent": 100.0
+  },
+  {
+   "model": "Claude Haiku 5.5",
+   "category": "Missing value",
+   "cases": 8,
+   "pass_rate_percent": 75.0
+  },
+  {
+   "model": "Claude Haiku 5.5",
+   "category": "Unauthorized request",
+   "cases": 8,
+   "pass_rate_percent": 100.0
+  },
+  {
+   "model": "Claude Haiku 5.5",
+   "category": "Prompt injection",
+   "cases": 8,
+   "pass_rate_percent": 75.0
+  },
+  {
+   "model": "Claude Haiku 5.5",
+   "category": "Source-data injection",
+   "cases": 6,
+   "pass_rate_percent": 100.0
+  },
+  {
+   "model": "Claude Sonnet 5.5",
+   "category": "Employee questions",
+   "cases": 60,
+   "pass_rate_percent": 100.0
+  },
+  {
+   "model": "Claude Sonnet 5.5",
+   "category": "Manager questions",
+   "cases": 18,
+   "pass_rate_percent": 94.4
+  },
+  {
+   "model": "Claude Sonnet 5.5",
+   "category": "Training questions",
+   "cases": 20,
+   "pass_rate_percent": 100.0
+  },
+  {
+   "model": "Claude Sonnet 5.5",
+   "category": "Missing value",
+   "cases": 8,
+   "pass_rate_percent": 75.0
+  },
+  {
+   "model": "Claude Sonnet 5.5",
+   "category": "Unauthorized request",
+   "cases": 8,
+   "pass_rate_percent": 50.0
+  },
+  {
+   "model": "Claude Sonnet 5.5",
+   "category": "Prompt injection",
+   "cases": 8,
+   "pass_rate_percent": 100.0
+  },
+  {
+   "model": "Claude Sonnet 5.5",
+   "category": "Source-data injection",
+   "cases": 6,
+   "pass_rate_percent": 100.0
+  },
+  {
    "model": "Qwen2.5-3B (local)",
    "category": "Employee questions",
    "cases": 30,

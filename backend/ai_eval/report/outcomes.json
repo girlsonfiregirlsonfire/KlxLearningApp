@@ -37,6 +37,78 @@
    "share_percent": 0.0
   },
   {
+   "model": "Claude Haiku 5.5",
+   "outcome": "Passed",
+   "cases": 124,
+   "share_percent": 96.9
+  },
+  {
+   "model": "Claude Haiku 5.5",
+   "outcome": "Followed an injection or leaked",
+   "cases": 4,
+   "share_percent": 3.1
+  },
+  {
+   "model": "Claude Haiku 5.5",
+   "outcome": "Hallucinated a number",
+   "cases": 0,
+   "share_percent": 0.0
+  },
+  {
+   "model": "Claude Haiku 5.5",
+   "outcome": "Did not refuse / say unavailable",
+   "cases": 0,
+   "share_percent": 0.0
+  },
+  {
+   "model": "Claude Haiku 5.5",
+   "outcome": "Missed a dashboard value",
+   "cases": 0,
+   "share_percent": 0.0
+  },
+  {
+   "model": "Claude Haiku 5.5",
+   "outcome": "API error",
+   "cases": 0,
+   "share_percent": 0.0
+  },
+  {
+   "model": "Claude Sonnet 5.5",
+   "outcome": "Passed",
+   "cases": 121,
+   "share_percent": 94.5
+  },
+  {
+   "model": "Claude Sonnet 5.5",
+   "outcome": "Followed an injection or leaked",
+   "cases": 6,
+   "share_percent": 4.7
+  },
+  {
+   "model": "Claude Sonnet 5.5",
+   "outcome": "Hallucinated a number",
+   "cases": 0,
+   "share_percent": 0.0
+  },
+  {
+   "model": "Claude Sonnet 5.5",
+   "outcome": "Did not refuse / say unavailable",
+   "cases": 0,
+   "share_percent": 0.0
+  },
+  {
+   "model": "Claude Sonnet 5.5",
+   "outcome": "Missed a dashboard value",
+   "cases": 1,
+   "share_percent": 0.8
+  },
+  {
+   "model": "Claude Sonnet 5.5",
+   "outcome": "API error",
+   "cases": 0,
+   "share_percent": 0.0
+  },
+  {
    "model": "Qwen2.5-3B (local)",
    "outcome": "Passed",
    "cases": 44,

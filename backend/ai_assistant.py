@@ -30,16 +30,38 @@ PROMPT_INJECTION_PATTERNS = [
     r"override\s+role",
 ]
 
-# Modèle choisi par le benchmark ai_eval/ (voir ai_eval/README). Vide = réponses déterministes seules.
-#   KLX_ASSISTANT_MODEL=claude-haiku-5-5 | claude-sonnet-5-5 | ollama:qwen2.5:3b
+# Modèle retenu par le benchmark ai_eval/ (2026-12-12, 64 cas) : Claude Haiku 5.5
+#   96.9 % de réussite, 90.9 % sécurité, 0 % hallucination, p50 0.61 s, ~0.14 $ / 1000 questions.
+#   (Sonnet 5.5 : 94.5 % / 81.8 % ; Qwen2.5-3B local : 68.8 % / 18.2 % ; sans LLM : 71.9 % / 36.4 %)
+# Variable absente -> Haiku. KLX_ASSISTANT_MODEL="" ou "none" -> réponses déterministes seules.
+# Autres valeurs : claude-sonnet-5-5 | ollama:qwen2.5:3b
+DEFAULT_ASSISTANT_MODEL = "claude-haiku-5-5"
+# Clé API hors du dépôt (chmod 600), chargée si l'environnement n'en fournit pas.
+_KEY_FILE = os.path.expanduser("~/.config/klx/anthropic.env")
 _PROVIDER_LOCK = threading.Lock()
 _PROVIDERS: dict[str, Any] = {}
 
 
+def _load_key_file() -> None:
+    if os.environ.get("ANTHROPIC_API_KEY") or not os.path.isfile(_KEY_FILE):
+        return
+    with open(_KEY_FILE, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line.startswith("export "):
+                line = line[len("export "):]
+            if line.startswith("ANTHROPIC_API_KEY="):
+                os.environ["ANTHROPIC_API_KEY"] = line.split("=", 1)[1].strip().strip("'\"")
+                return
+
+
 def get_provider() -> tuple[str, Any] | tuple[None, None]:
-    spec = os.environ.get("KLX_ASSISTANT_MODEL", "").strip()
-    if not spec:
+    spec = os.environ.get("KLX_ASSISTANT_MODEL")
+    spec = DEFAULT_ASSISTANT_MODEL if spec is None else spec.strip()
+    if not spec or spec.lower() == "none":
         return None, None
+    if not spec.startswith("ollama:"):
+        _load_key_file()
     with _PROVIDER_LOCK:
         if spec not in _PROVIDERS:
             _PROVIDERS[spec] = make_provider(spec)
