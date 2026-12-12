@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import dataclasses
 import io
+import json
 import os
 import secrets
 import threading
@@ -935,10 +936,12 @@ def get_kpis(
     bu: str | None = Query(None),
     provider_type: str | None = Query(None),
     employee_email: str | None = Query(None),
+    filters: str | None = Query(None, max_length=4000),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
     if session.role == "Finance":
         raise HTTPException(status_code=403, detail="Finance role does not have access to executive learning KPIs")
+    flt = _parse_filters(filters)
     st = runtime._require_state(isolated=isolated)
     comp_engine, summaries = _compute_summaries(st)
 
@@ -949,6 +952,9 @@ def get_kpis(
         if not t_pid or (scope_pids is not None and t_pid not in scope_pids):
             raise HTTPException(status_code=403, detail="Access denied to requested employee record")
         scope_pids = {t_pid}
+    if flt:
+        base = scope_pids if scope_pids is not None else set(st.identity.employees)
+        scope_pids = _filter_pids(st, summaries, base, flt)
 
     pt = (provider_type or "").strip().lower() or None
     if pt not in {None, "internal", "external"}:
@@ -962,8 +968,52 @@ def get_kpis(
         provider_type_filter=pt,
         person_ids_scope=scope_pids,
     )
-    kpis["scope"] = {"role": session.role, "bu": bu or None, "provider_type": pt, "employee_email": employee_email}
+    kpis["scope"] = {"role": session.role, "bu": bu or None, "provider_type": pt, "employee_email": employee_email,
+                     "filters": {k: sorted(v) for k, v in flt.items()}}
     return kpis
+
+
+# Colonnes filtrables du tableau de bord (Manager et Training), appliquées aux KPI et à la liste.
+DASHBOARD_FILTERS: dict[str, tuple[str, Any]] = {
+    "bu": ("Business unit", lambda e, s: (e.primary_bu if e.bu_supported else "Unknown") if e else (s.primary_bu or "Unknown")),
+    "team": ("Team", lambda e, s: (e.team if e else "") or "Not set"),
+    "employee_type": ("Employee type", lambda e, s: (e.employee_type if e else "") or "Not set"),
+    "role": ("Role", lambda e, s: (e.role if e else "") or "Not set"),
+    "job_title": ("Job title", lambda e, s: (e.job_title if e else "") or "Not set"),
+    "manager": ("Manager", lambda e, s: (e.manager_name or e.manager_email if e else "") or "Not set"),
+}
+
+
+def _parse_filters(filters: str | None) -> dict[str, set[str]]:
+    """filters = JSON {"team": ["A", "B"], "status": ["At Risk"]}; unknown columns are refused."""
+    if not filters:
+        return {}
+    try:
+        raw = json.loads(filters)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="filters must be JSON") from exc
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail="filters must be a JSON object")
+    out: dict[str, set[str]] = {}
+    for k, v in raw.items():
+        if k not in DASHBOARD_FILTERS:
+            raise HTTPException(status_code=400, detail=f"Unknown filter column '{k}'")
+        vals = {str(x) for x in (v if isinstance(v, list) else [v]) if str(x)}
+        if vals:
+            out[k] = vals
+    return out
+
+
+def _filter_pids(st: ApplicationState, summaries: dict[str, Any], pids: set[str],
+                 flt: dict[str, set[str]]) -> set[str]:
+    if not flt:
+        return pids
+    keep = set()
+    for pid in pids:
+        e, s = st.identity.employees.get(pid), summaries.get(pid)
+        if all(DASHBOARD_FILTERS[k][1](e, s) in vals for k, vals in flt.items()):
+            keep.add(pid)
+    return keep
 
 
 def _person_row(st: ApplicationState, s: Any) -> dict[str, Any]:
@@ -974,6 +1024,12 @@ def _person_row(st: ApplicationState, s: Any) -> dict[str, Any]:
         "email": s.email,
         "primary_bu": s.primary_bu,
         "job_title": emp.job_title if emp else "",
+        "team": emp.team if emp else "",
+        "employee_type": emp.employee_type if emp else "",
+        "category": emp.category if emp else "",
+        "role": emp.role if emp else "",
+        "manager": (emp.manager_name or emp.manager_email) if emp else "",
+        "entry_date": _iso(emp.entry_date) if emp else "",
         "status": s.status,
         "obligations_total": s.obligations_total,
         "obligations_compliant": s.obligations_compliant,
@@ -995,13 +1051,15 @@ def list_people(
     bu: str | None = Query(None),
     status: str | None = Query(None),
     q: str | None = Query(None),
+    filters: str | None = Query(None, max_length=4000),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
     if session.role == "Finance":
         raise HTTPException(status_code=403, detail="Finance role cannot view employee learning profiles")
+    flt = _parse_filters(filters)
     st = runtime._require_state(isolated=isolated)
     _, summaries = _compute_summaries(st)
-    allowed_pids = _scope_pids(st, session, summaries)
+    allowed_pids = _filter_pids(st, summaries, _scope_pids(st, session, summaries), flt)
 
     if target_email:
         t_pid = st.identity.resolve_email(target_email)
@@ -1023,6 +1081,31 @@ def list_people(
             continue
         items.append(_person_row(st, s))
     return {"count": len(items), "items": items}
+
+
+@app.get("/api/dashboard/filters")
+def dashboard_filter_options(
+    session: Session = Depends(current_session),
+    bu: str | None = Query(None),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    """Filterable columns and their possible values (with counts) inside the caller's own scope only."""
+    if session.role not in {"Manager", "Training"}:
+        raise HTTPException(status_code=403, detail="Dashboard filters are available to Manager and Training")
+    st = runtime._require_state(isolated=isolated)
+    _, summaries = _compute_summaries(st)
+    pids = [p for p in _scope_pids(st, session, summaries) if p in summaries]
+    if bu:
+        pids = [p for p in pids if summaries[p].primary_bu == bu]
+    columns = []
+    for key, (label, fn) in DASHBOARD_FILTERS.items():
+        counts: dict[str, int] = {}
+        for pid in pids:
+            v = fn(st.identity.employees.get(pid), summaries.get(pid))
+            counts[v] = counts.get(v, 0) + 1
+        columns.append({"key": key, "label": label,
+                        "values": [{"value": v, "count": n} for v, n in sorted(counts.items(), key=lambda x: (-x[1], x[0]))]})
+    return {"people": len(pids), "columns": columns}
 
 
 @app.get("/api/people/profile")
@@ -1723,6 +1806,7 @@ def imports_changes_csv(id: str = Query(...), session: Session = Depends(current
 @app.get("/api/export/compliance.csv")
 def export_compliance_csv(
     session: Session = Depends(current_session),
+    filters: str | None = Query(None, max_length=4000),
     isolated: bool = Query(False),
 ) -> StreamingResponse:
     r, em = session.role, session.email
@@ -1747,6 +1831,8 @@ def export_compliance_csv(
         allowed_pids.update(st.identity.direct_reports.get(actor_pid, []))
     elif r == "Training":
         allowed_pids = set(summaries.keys())
+    if r in {"Manager", "Training"}:  # same column filters as the dashboard
+        allowed_pids = _filter_pids(st, summaries, allowed_pids, _parse_filters(filters))
 
     buf = io.StringIO()
     cols = ["person_id", "primary_bu", "status", "obligations_total", "obligations_compliant", "obligations_at_risk", "obligations_non_compliant"]

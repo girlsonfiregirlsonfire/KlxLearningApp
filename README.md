@@ -55,6 +55,16 @@ from `data/`. The isolated test copy is never saved, and **Restore baseline** de
 - `KLX_STATE_DIR` sets another location for the state file.
 - `KLX_PERSIST=0` turns saving off.
 
+## Dashboard column filters (Manager and Training)
+
+Above the dashboard, **Filter by** has one menu per column: Business unit, Team, Employee type, Role, Job title and Manager.
+- A menu only offers the values found in your own scope. For a Manager, these are their direct reports.
+- Each value shows how many people have it.
+- Several values in one column mean "any of them". Several columns mean "all of them".
+- The filters apply to the KPIs, the charts, the employee list and the CSV export.
+- A Manager cannot widen their scope with a filter.
+- API: `GET /api/dashboard/filters`, plus `filters={"team":["..."]}` on `/api/kpis`, `/api/people` and `/api/export/compliance.csv`.
+
 ## Weekly data files (employee and training files)
 
 These three files change every week. The app takes each new version, checks it and shows what changed before it is used.

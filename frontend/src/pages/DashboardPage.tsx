@@ -7,6 +7,7 @@ import { StatusBadge } from '../components/StatusBadge';
 import { ProfileView } from '../components/ProfileView';
 import { Card, ErrorBox, Modal, PageHeader, Skeleton, Stat, Table, Th, btn, fmtHours, fmtRate, input } from '../components/ui';
 import { BarList, Donut, STATUS_COLOR } from '../components/charts';
+import { ColumnFilterState, ColumnFilters, FilterColumn, filtersParam } from '../components/ColumnFilters';
 
 const STATUSES = ['Non-Compliant', 'At Risk', 'Compliant', 'Unresolved', 'Not Applicable'];
 
@@ -22,12 +23,37 @@ export const DashboardPage: React.FC = () => {
   const [limit, setLimit] = useState(50);
   const [buMetric, setBuMetric] = useState<'obligation' | 'employee'>('obligation');
   const [error, setError] = useState('');
+  const [colFilters, setColFilters] = useState<ColumnFilterState>({});
+  const [filterCols, setFilterCols] = useState<FilterColumn[]>([]);
+  const [scopeCount, setScopeCount] = useState<number | undefined>();
+  const canFilter = session.role === 'Manager' || session.role === 'Training';
+  const fp = filtersParam(colFilters);
 
-  // Le filtre employé appartient à la session courante.
+  // Le filtre employé et les filtres de colonnes appartiennent à la session courante.
   useEffect(() => {
     setEmployeeFilter('');
+    setColFilters({});
     setDrill(null);
   }, [session.role]);
+
+  // Valeurs possibles de chaque colonne, limitées au périmètre du rôle (rapports directs pour un Manager).
+  useEffect(() => {
+    if (!canFilter) {
+      setFilterCols([]);
+      return;
+    }
+    let active = true;
+    apiFetch<{ people: number; columns: FilterColumn[] }>('/api/dashboard/filters', session, undefined, { bu: session.buFilter })
+      .then((r) => {
+        if (!active) return;
+        setFilterCols(r.columns);
+        setScopeCount(r.people);
+      })
+      .catch(() => active && setFilterCols([]));
+    return () => {
+      active = false;
+    };
+  }, [session.role, session.buFilter, session.isolated, session.refreshTick, canFilter]);
 
   useEffect(() => {
     let active = true;
@@ -37,8 +63,9 @@ export const DashboardPage: React.FC = () => {
         bu: session.buFilter,
         provider_type: providerType,
         employee_email: employeeFilter,
+        filters: fp,
       }),
-      apiFetch<{ items: PersonItem[] }>('/api/people', session, undefined, { bu: session.buFilter }),
+      apiFetch<{ items: PersonItem[] }>('/api/people', session, undefined, { bu: session.buFilter, filters: fp }),
     ])
       .then(([k, p]) => {
         if (!active) return;
@@ -49,14 +76,14 @@ export const DashboardPage: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [session.role, session.buFilter, session.isolated, session.refreshTick, providerType, employeeFilter]);
+  }, [session.role, session.buFilter, session.isolated, session.refreshTick, providerType, employeeFilter, fp]);
 
   const filteredPeople = useMemo(() => {
     const q = search.trim().toLowerCase();
     return people.filter(
       (p) =>
         (!statusFilter || p.status === statusFilter) &&
-        (!q || `${p.full_name} ${p.email} ${p.person_id}`.toLowerCase().includes(q))
+        (!q || `${p.full_name} ${p.email} ${p.person_id} ${p.team || ''} ${p.job_title || ''}`.toLowerCase().includes(q))
     );
   }, [people, search, statusFilter]);
 
@@ -74,7 +101,7 @@ export const DashboardPage: React.FC = () => {
   };
 
   const downloadCsv = () =>
-    apiDownload('/api/export/compliance.csv', session, 'compliance_export.csv').catch((e) =>
+    apiDownload('/api/export/compliance.csv', session, 'compliance_export.csv', { filters: fp }).catch((e) =>
       session.notify(e.message, 'error')
     );
 
@@ -125,7 +152,7 @@ export const DashboardPage: React.FC = () => {
         title={title}
         subtitle={
           kpis
-            ? `Reference date ${kpis.reference_date} • activity interval ${kpis.interval.start} → ${kpis.interval.end} • ${kpis.active_headcount} active employee(s) in scope${session.buFilter ? ` • BU ${session.buFilter}` : ''}`
+            ? `Reference date ${kpis.reference_date} • activity interval ${kpis.interval.start} → ${kpis.interval.end} • ${kpis.active_headcount} active employee(s) in scope${session.buFilter ? ` • BU ${session.buFilter}` : ''}${fp ? ' • column filters applied' : ''}`
             : 'Loading…'
         }
         actions={
@@ -157,6 +184,10 @@ export const DashboardPage: React.FC = () => {
           </>
         }
       />
+
+      {canFilter && filterCols.length > 0 && (
+        <ColumnFilters columns={filterCols} value={colFilters} onChange={setColFilters} people={scopeCount} />
+      )}
 
       {!kpis || !c ? (
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -296,7 +327,7 @@ export const DashboardPage: React.FC = () => {
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search name, email, ID"
+                placeholder="Search name, email, team, title"
                 className={`${input} pl-8 w-full sm:w-56`}
               />
             </div>
@@ -314,6 +345,8 @@ export const DashboardPage: React.FC = () => {
             <>
               <Th>Employee</Th>
               <Th>Primary BU</Th>
+              {canFilter && <Th>Team</Th>}
+              {canFilter && <Th>Job title</Th>}
               <Th>Compliance status</Th>
               <Th>Obligations (C / At risk / Non-C)</Th>
               <Th>Next deadline</Th>
@@ -330,6 +363,8 @@ export const DashboardPage: React.FC = () => {
                 </button>
               </td>
               <td className="py-2 px-3">{p.primary_bu || 'Unknown'}</td>
+              {canFilter && <td className="py-2 px-3">{p.team || <span className="text-slate-400">—</span>}</td>}
+              {canFilter && <td className="py-2 px-3">{p.job_title || <span className="text-slate-400">—</span>}</td>}
               <td className="py-2 px-3">
                 <StatusBadge status={p.status} />
               </td>

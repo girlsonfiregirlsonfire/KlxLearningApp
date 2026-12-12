@@ -19,6 +19,12 @@ export interface PersonItem {
   email: string;
   primary_bu: string;
   job_title: string;
+  team?: string;
+  employee_type?: string;
+  category?: string;
+  role?: string;
+  manager?: string;
+  entry_date?: string;
   status: string;
   obligations_total: number;
   obligations_compliant: number;
