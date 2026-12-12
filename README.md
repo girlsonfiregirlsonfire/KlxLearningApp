@@ -45,6 +45,27 @@ cannot choose an email, so roles are never combined.
 As Training, **Isolated test copy** clones the initialized snapshot. Every role then works on that copy
 (`?isolated=true`). **Restore baseline** discards the copy and regenerates the baseline outputs.
 
+## Saved state
+
+The backend saves the business-rules configuration and workflow data (catalogue, assignments, requests,
+approvals, certifications, notifications, audit) to `state/app_state.json` after every successful change.
+This state is reloaded on restart. Population, activities and the IFCAM directory are always recomputed
+from `data/`. The isolated test copy is never saved, and **Restore baseline** deletes the saved file.
+
+- `KLX_STATE_DIR` sets another location for the state file.
+- `KLX_PERSIST=0` turns saving off.
+
+## Tests (AT01–AT17)
+
+```bash
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pytest
+```
+
+Each test runs on a fresh isolated copy of the baseline, with outputs redirected to a temporary folder, so the
+real `outputs/` and `state/` are never touched. The run writes the test execution report (AT16) to
+`tests/report/test_execution_report.md`.
+
 ## Generated outputs
 
 - `outputs/IFCAM_Generated_Directory.csv`: the 28-column directory (UTF-8 BOM, `;`, CRLF)

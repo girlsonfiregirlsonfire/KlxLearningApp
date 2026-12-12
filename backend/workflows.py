@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any
 
 import pandas as pd
@@ -84,7 +84,7 @@ class WorkflowEngine:
     ) -> None:
         ev = AuditEvent(
             event_id=f"AUD-{len(self.audit_log) + 1:06d}",
-            timestamp=datetime.utcnow().isoformat() + "Z",
+            timestamp=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
             actor=actor,
             role=role,
             action=action,
@@ -112,7 +112,7 @@ class WorkflowEngine:
         self._seen_notif_keys.add(dedup_key)
         self.notifications.append(NotificationItem(
             notification_id=f"NOTIF-{len(self.notifications) + 1:06d}",
-            created_at=datetime.utcnow().isoformat() + "Z",
+            created_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
             recipient_email=recipient_email.lower(),
             recipient_role=recipient_role,
             category=category,

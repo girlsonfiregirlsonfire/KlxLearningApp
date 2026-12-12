@@ -9,9 +9,10 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
@@ -20,6 +21,7 @@ from ai_assistant import RoleAwareAiAssistant
 from compliance import BusinessRulesConfig, ComplianceAndKpiEngine
 from identity import IdentityAndActivityEngine
 from ifcam_sync import IfcamSyncEngine, clean_str, write_ifcam_outputs
+from persistence import StateStore
 from loader import load_csv_auto, load_excel_sheet, parse_date_flex, read_ifcam_spec_columns
 from snapshot import ApplicationState, SnapshotManager
 from workflows import WorkflowEngine
@@ -225,6 +227,8 @@ class CatalogueSuggestPayload(BaseModel):
 class HubRuntime:
     def __init__(self) -> None:
         self.ref_dir, self.comp_dir, self.out_dir = _resolve_paths()
+        project_root = Path(os.environ.get("KLX_PROJECT_ROOT", Path(__file__).resolve().parent.parent))
+        self.store = StateStore.from_env(project_root)
         self.snapshots = SnapshotManager()
         self.state: ApplicationState | None = None
         self.isolated_state: ApplicationState | None = None
@@ -418,7 +422,15 @@ class HubRuntime:
 
 
 runtime = HubRuntime()
-app = FastAPI(title="KLX Learning Hub API", version="4.0")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    on_startup()
+    yield
+
+
+app = FastAPI(title="KLX Learning Hub API", version="4.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in os.environ.get(
@@ -431,9 +443,34 @@ app.add_middleware(
 )
 
 
-@app.on_event("startup")
 def on_startup() -> None:
-    runtime.initialize_baseline(write_files=True)
+    # 1. Baseline déterministe + snapshot restaurable (section 4.1), toujours recalculés depuis les datasets.
+    st = runtime.initialize_baseline(write_files=True)
+    # 2. Reprise du travail sauvegardé (config + workflows) par-dessus, sans toucher au snapshot baseline.
+    saved_cfg = runtime.store.load_into(st.workflows)
+    if saved_cfg is not None:
+        st.config = saved_cfg
+        runtime.recalculate_state(st)
+
+
+_MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_NOT_PERSISTED = {"/api/session", "/api/snapshot/isolate", "/api/snapshot/restore", "/api/ai/ask", "/api/catalogue/ai-suggest"}
+
+
+@app.middleware("http")
+async def persist_after_change(request: Request, call_next: Any) -> Any:
+    """Sauvegarde l'état réel après chaque modification réussie; la copie isolée n'est jamais persistée."""
+    response = await call_next(request)
+    if (
+        request.method in _MUTATING_METHODS
+        and response.status_code < 400
+        and request.url.path.startswith("/api/")
+        and request.url.path not in _NOT_PERSISTED
+        and request.query_params.get("isolated", "false").lower() not in {"true", "1"}
+        and runtime.state is not None
+    ):
+        runtime.store.save(runtime.state.config, runtime.state.workflows)
+    return response
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -504,6 +541,7 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "reference_date": st.config.reference_date.isoformat(),
         "has_baseline_snapshot": runtime.snapshots.has_baseline(),
+        "persisted_state": runtime.store.exists(),
         "active_employees": sum(1 for e in st.identity.employees.values() if e.is_active),
         "activities_count": len(st.identity.activities),
     }
@@ -542,6 +580,7 @@ def snapshot_isolate(session: Session = Depends(current_session)) -> dict[str, A
 def snapshot_restore(session: Session = Depends(current_session)) -> dict[str, Any]:
     require_role(session, "Training")
     runtime.isolated_state = None
+    runtime.store.clear()  # le travail sauvegardé est abandonné au profit du baseline initialisé
     runtime.state = runtime.snapshots.restore_baseline()
     runtime.initialize_baseline(write_files=True)
     return {"restored": True, "reference_date": runtime.state.config.reference_date.isoformat()}
