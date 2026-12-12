@@ -47,6 +47,15 @@ def parse_hours_value(val: Any) -> float | None:
         return None
 
 
+def _norm_gender(val: Any) -> str:
+    g = clean_str(val).lower()
+    if g in {"f", "female", "femme", "feminino", "woman", "w"}:
+        return "Female"
+    if g in {"m", "male", "homme", "masculino", "man", "h"}:
+        return "Male"
+    return ""
+
+
 def parse_float_value(val: Any) -> float | None:
     s = clean_str(val).replace("%", "").strip()
     if not s:
@@ -84,6 +93,7 @@ class EmployeeRecord:
     is_active: bool
     bu_supported: bool
     pifor_codes: list[str] = field(default_factory=list)
+    gender: str = ""  # "Female" | "Male" | "" (colonne Gender du fichier RH; sert aux avatars de l'organigramme)
 
 
 @dataclass
@@ -166,14 +176,25 @@ class IdentityAndActivityEngine:
         raw_people: list[dict[str, Any]] = []
         email_lookup: dict[str, dict[str, Any]] = {}
         if not df_hr.empty:
+            blank_rows = 0
             for idx, r in df_hr.iterrows():
                 d = clean_record(r)
+                # Fully blank spreadsheet rows are not people: skip them (ids stay tied to the row index).
+                if all(v is None or v == "" for k, v in d.items() if k != "_row_number"):
+                    blank_rows += 1
+                    continue
                 d["_pid"] = f"P{idx + 1:05d}"
                 raw_people.append(d)
                 for ecol in ("Email K Lx", "Email", "Client Email"):
                     em = clean_str(d.get(ecol)).lower()
                     if em:
                         email_lookup[em] = d
+            if blank_rows:
+                self.diagnostics.append({
+                    "level": "info",
+                    "file": "KLx360_Employee_ 18 Nov 2026 15_15.xlsx",
+                    "message": f"Skipped {blank_rows} fully blank HR row(s): they are not people",
+                })
 
         seen_mov = set(applied_movement_ids or set())
         if not df_movements.empty:
@@ -302,6 +323,7 @@ class IdentityAndActivityEngine:
                 is_active=active,
                 bu_supported=bu_supported,
                 pifor_codes=pifor_list,
+                gender=_norm_gender(d.get("Gender")),
             )
             self.employees[pid] = emp
 
@@ -395,6 +417,7 @@ class IdentityAndActivityEngine:
                     prov_content_to_course[(prov, pcid)] = cid
 
         # 1. IFCAM (20261118_Extract_IFCAM - Copia.csv)
+        ifcam_file = df_ifcam.attrs.get("source_file") or "20261118_Extract_IFCAM - Copia.csv"
         if not df_ifcam.empty:
             for idx, r in df_ifcam.iterrows():
                 row_num = idx + 2
@@ -431,7 +454,7 @@ class IdentityAndActivityEngine:
                 if pid is None:
                     self.diagnostics.append({
                         "level": "warning",
-                        "file": "20261118_Extract_IFCAM - Copia.csv",
+                        "file": ifcam_file,
                         "row": row_num,
                         "message": f"Unmatched/ambiguous IFCAM learner: email={email}, ext_id={ext_id}, code={emp_code}",
                     })
@@ -440,7 +463,7 @@ class IdentityAndActivityEngine:
                 self.activities.append(NormalizedActivity(
                     activity_uid=dedup_key,
                     provider="IFCAM",
-                    source_file="20261118_Extract_IFCAM - Copia.csv",
+                    source_file=ifcam_file,
                     source_row=row_num,
                     person_id=pid,
                     raw_email=email,
@@ -466,7 +489,8 @@ class IdentityAndActivityEngine:
         # 2. LinkedIn Learning (LinkedIn_LearnerDetail_30Sep2026-31Oct2026.csv)
         if not df_linkedin.empty:
             for idx, r in df_linkedin.iterrows():
-                row_num = idx + 2
+                row_num = int(r.get("_source_row") or idx + 2)
+                src_file = clean_str(r.get("_source_file")) or "LinkedIn_LearnerDetail_30Sep2026-31Oct2026.csv"
                 email = clean_str(r.get("Email")).lower()
                 content_id = clean_str(r.get("Content ID"))
                 content_name = clean_str(r.get("Content Name"))
@@ -491,7 +515,7 @@ class IdentityAndActivityEngine:
                 if pid is None:
                     self.diagnostics.append({
                         "level": "warning",
-                        "file": "LinkedIn_LearnerDetail_30Sep2026-31Oct2026.csv",
+                        "file": src_file,
                         "row": row_num,
                         "message": f"Unmatched/ambiguous LinkedIn learner: email={email}",
                     })
@@ -500,7 +524,7 @@ class IdentityAndActivityEngine:
                 self.activities.append(NormalizedActivity(
                     activity_uid=dedup_key,
                     provider="LinkedIn",
-                    source_file="LinkedIn_LearnerDetail_30Sep2026-31Oct2026.csv",
+                    source_file=src_file,
                     source_row=row_num,
                     person_id=pid,
                     raw_email=email,
@@ -520,13 +544,14 @@ class IdentityAndActivityEngine:
                     observed_hours=obs_hours,
                     estimated_hours=None,
                     request_id="",
-                    provenance=f"LinkedIn row {row_num} ({last_viewed_raw or completed_raw or started_raw})",
+                    provenance=f"LinkedIn {src_file} row {row_num} ({last_viewed_raw or completed_raw or started_raw})",
                 ))
 
         # 3. Pluralsight (Pluralsight_CourseSummary_202610.csv) — échelle brute 0..1
         if not df_pluralsight.empty:
             for idx, r in df_pluralsight.iterrows():
-                row_num = idx + 2
+                row_num = int(r.get("_source_row") or idx + 2)
+                src_file = clean_str(r.get("_source_file")) or "Pluralsight_CourseSummary_202610.csv"
                 email = clean_str(r.get("Email")).lower()
                 content_id = clean_str(r.get("ContentId"))
                 content_name = clean_str(r.get("ContentName"))
@@ -539,7 +564,7 @@ class IdentityAndActivityEngine:
                 if raw_comp_frac is not None and (raw_comp_frac < 0.0 or raw_comp_frac > 1.0):
                     self.diagnostics.append({
                         "level": "error",
-                        "file": "Pluralsight_CourseSummary_202610.csv",
+                        "file": src_file,
                         "row": row_num,
                         "message": f"Rejected out-of-range Pluralsight CompletionPercentage={raw_comp_frac}",
                     })
@@ -560,7 +585,7 @@ class IdentityAndActivityEngine:
                 if pid is None:
                     self.diagnostics.append({
                         "level": "warning",
-                        "file": "Pluralsight_CourseSummary_202610.csv",
+                        "file": src_file,
                         "row": row_num,
                         "message": f"Unmatched/ambiguous Pluralsight learner: email={email}",
                     })
@@ -569,7 +594,7 @@ class IdentityAndActivityEngine:
                 self.activities.append(NormalizedActivity(
                     activity_uid=dedup_key,
                     provider="Pluralsight",
-                    source_file="Pluralsight_CourseSummary_202610.csv",
+                    source_file=src_file,
                     source_row=row_num,
                     person_id=pid,
                     raw_email=email,
@@ -589,10 +614,11 @@ class IdentityAndActivityEngine:
                     observed_hours=obs_hours,
                     estimated_hours=est_hours,
                     request_id="",
-                    provenance=f"Pluralsight row {row_num}",
+                    provenance=f"Pluralsight {src_file} row {row_num}",
                 ))
 
         # 4. Supplementary_Learning_Activity.csv
+        supp_file = df_supp.attrs.get("source_file") or "Supplementary_Learning_Activity.csv"
         if not df_supp.empty:
             for idx, r in df_supp.iterrows():
                 row_num = idx + 2
@@ -617,7 +643,7 @@ class IdentityAndActivityEngine:
                 if pid is None:
                     self.diagnostics.append({
                         "level": "warning",
-                        "file": "Supplementary_Learning_Activity.csv",
+                        "file": supp_file,
                         "row": row_num,
                         "message": f"Unmatched/ambiguous Supplementary learner: email={email}",
                     })
@@ -625,7 +651,7 @@ class IdentityAndActivityEngine:
                 self.activities.append(NormalizedActivity(
                     activity_uid=dedup_key,
                     provider=prov,
-                    source_file="Supplementary_Learning_Activity.csv",
+                    source_file=supp_file,
                     source_row=row_num,
                     person_id=pid,
                     raw_email=email,

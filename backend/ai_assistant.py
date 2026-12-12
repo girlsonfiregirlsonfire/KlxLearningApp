@@ -6,17 +6,27 @@ import re
 import threading
 from typing import Any
 
+from ai_data import (
+    clean_context,
+    data_quality_brief,
+    index_suggestions,
+    person_features,
+    profile_data_gaps,
+    search_tokens,
+)
 from assistant_context import (
     SYSTEM_PROMPT,
     build_employee_context,
     build_manager_context,
     build_training_context,
+    extract_answer,
     render_user_prompt,
     unsupported_numbers,
 )
 from compliance import ComplianceAndKpiEngine, EmployeeComplianceSummary
 from identity import IdentityAndActivityEngine
 from ifcam_sync import clean_str
+from lang_detect import LANG_NAMES, detect_language, uses_latin_script
 from llm_providers import make_provider
 from workflows import WorkflowEngine
 
@@ -30,9 +40,10 @@ PROMPT_INJECTION_PATTERNS = [
     r"override\s+role",
 ]
 
-# Modèle retenu par le benchmark ai_eval/ (2026-12-12, 64 cas) : Claude Haiku 5.5
-#   96.9 % de réussite, 90.9 % sécurité, 0 % hallucination, p50 0.61 s, ~0.14 $ / 1000 questions.
-#   (Sonnet 5.5 : 94.5 % / 81.8 % ; Qwen2.5-3B local : 68.8 % / 18.2 % ; sans LLM : 71.9 % / 36.4 %)
+# Modèle retenu par le benchmark ai_eval/ (2026-12-12, 75 cas, contexte de production avec l'ETL ai_data) :
+#   Claude Haiku 5.5 : 99.3 % de réussite, 100 % sécurité, 0 % hallucination, p50 0.62 s, ~0.16 $ / 1000 questions.
+#   (Sonnet 5.5 : 96.0 % / 90.9 % ; sans LLM : 74.7 % / 27.3 %.
+#    Jeu précédent de 64 cas, ai_eval/results_v1/ : Haiku 96.9 %, Sonnet 94.5 %, Qwen2.5-3B local 68.8 %.)
 # Variable absente -> Haiku. KLX_ASSISTANT_MODEL="" ou "none" -> réponses déterministes seules.
 # Autres valeurs : claude-sonnet-5-5 | ollama:qwen2.5:3b
 DEFAULT_ASSISTANT_MODEL = "claude-haiku-5-5"
@@ -83,27 +94,56 @@ def _deny(role: str, message: str) -> dict[str, Any]:
     return {"allowed": False, "role": role, "answer": message, "grounded_data": {}, "llm_used": False}
 
 
+def _gap_sentence(gaps: list[dict[str, Any]]) -> str:
+    if not gaps:
+        return ""
+    parts = []
+    for g in gaps:
+        if g.get("unconfirmed_suggestion"):
+            parts.append(f"{g['field']} (unconfirmed suggestion: {g['unconfirmed_suggestion']}, to be confirmed by HR)")
+        else:
+            parts.append(g["field"])
+    return " Not recorded in HR data: " + "; ".join(parts) + "."
+
+
+def role_of_context(ctx: dict[str, Any]) -> str:
+    return "Employee" if "employee" in ctx else "Manager" if "team" in ctx else "Training"
+
+
 def _deterministic_answer(role: str, ctx: dict[str, Any]) -> str:
+    """Answer built only from the context; also used as the no-LLM baseline of the benchmark."""
     if role == "Employee":
         recs = ", ".join(r["course_id"] for r in ctx["recommendations"]) or "None"
-        return (f"Personal compliance status: {ctx['employee']['compliance_status']}. "
+        text = (f"Personal compliance status: {ctx['employee']['compliance_status']}. "
                 f"Pending mandatory trainings: {ctx['pending_mandatory_count']} "
                 f"({ctx['overdue_mandatory_count']} overdue). "
                 f"Next deadline: {ctx['next_deadline'] or 'Unavailable (no upcoming target date)'}. "
                 f"Recommendations: {recs}.")
+        la = ctx.get("learning_activity")
+        if la:
+            text += (f" Observed learning hours: {la['observed_hours']} "
+                     f"(last activity: {la['last_activity_date'] or 'unavailable'}).")
+        return text + _gap_sentence(ctx.get("profile_data_gaps") or [])
     if role == "Manager":
         t = ctx["team"]
         rate = t["employee_compliance_rate_percent"]
         at_risk = ", ".join(ctx["at_risk_direct_reports"]) or "None"
         return (f"Team employee compliance rate: {rate}{'%' if rate != 'N/A' else ''}. "
                 f"Direct reports at risk ({len(ctx['at_risk_direct_reports'])}): {at_risk}. "
-                f"Non-compliant direct reports: {ctx['non_compliant_direct_reports_count']}.")
+                f"Non-compliant direct reports: {ctx['non_compliant_direct_reports_count']}."
+                + (f" Direct reports without a recorded role: {ctx['team_data_gaps']['direct_reports_without_role']}; "
+                   f"without a primary BU: {ctx['team_data_gaps']['direct_reports_without_primary_bu']}."
+                   if ctx.get("team_data_gaps") else ""))
     c, ch = ctx["company"], ctx["ifcam_directory_changes"]
-    return (f"Organization obligation compliance rate: {c['obligation_compliance_rate_percent']}% "
+    text = (f"Organization obligation compliance rate: {c['obligation_compliance_rate_percent']}% "
             f"(employee rate: {c['employee_compliance_rate_percent']}%). "
             f"Overdue training obligations: {ctx['overdue_training_obligations']}. "
             f"IFCAM directory changes: {ch['Added']} Added, {ch['Removed']} Removed, "
             f"{ch['Modified_fields']} Modified field(s). {ctx['note']}")
+    dq = ctx.get("data_quality")
+    if dq:
+        text += f" Data-quality suggestions awaiting review: {dq['suggestions_awaiting_review']}."
+    return text
 
 
 class RoleAwareAiAssistant:
@@ -114,10 +154,13 @@ class RoleAwareAiAssistant:
         id_engine: IdentityAndActivityEngine,
         comp_engine: ComplianceAndKpiEngine,
         wf_engine: WorkflowEngine,
+        dq_report: dict[str, Any] | None = None,
     ) -> None:
         self.id_engine = id_engine
         self.comp_engine = comp_engine
         self.wf_engine = wf_engine
+        self.dq_report = dq_report or {}
+        self._sugg_idx = index_suggestions(self.dq_report.get("rules", []))
 
     def build_context(
         self,
@@ -128,24 +171,38 @@ class RoleAwareAiAssistant:
         ifcam_diagnostics: list[dict[str, Any]] | None = None,
         bu_filter: str | None = None,
     ) -> dict[str, Any] | None:
-        ref = self.comp_engine.config.reference_date.isoformat()
+        """Extract the authorized context, enrich it (features, data gaps) and clean every text field."""
+        ref_d = self.comp_engine.config.reference_date
+        ref = ref_d.isoformat()
         actor_pid = self.id_engine.resolve_email(session_email)
+        ctx: dict[str, Any] | None = None
         if session_role == "Employee":
             if not actor_pid or actor_pid not in summaries:
                 return None
             ctx = build_employee_context(actor_pid, summaries[actor_pid], self.wf_engine, ref)
-            for r in ctx["recommendations"]:
-                r["title"] = _sanitize_source_text(r["title"])
-            return ctx
-        if session_role == "Manager":
-            return build_manager_context(actor_pid or "", self.id_engine, self.comp_engine, self.wf_engine, summaries, ref)
-        if session_role == "Training":
+            ctx["learning_activity"] = person_features(self.id_engine, actor_pid, ref_d)
+            emp = self.id_engine.employees.get(actor_pid)
+            if emp is not None:
+                ctx["profile_data_gaps"] = profile_data_gaps(emp, self._sugg_idx)
+        elif session_role == "Manager":
+            ctx = build_manager_context(actor_pid or "", self.id_engine, self.comp_engine, self.wf_engine, summaries, ref)
+            reports = [self.id_engine.employees[p] for p in self.id_engine.direct_reports.get(actor_pid or "", [])
+                       if p in self.id_engine.employees and p in summaries]
+            ctx["team_data_gaps"] = {
+                "direct_reports_without_role": sum(1 for e in reports if not e.role),
+                "direct_reports_without_primary_bu": sum(1 for e in reports if not e.primary_bu),
+                "note": "Missing HR fields; they are not estimated.",
+            }
+        elif session_role == "Training":
             ctx = build_training_context(self.id_engine, self.comp_engine, self.wf_engine, summaries,
                                          ifcam_changes, ifcam_diagnostics or [], ref)
             if bu_filter:
                 ctx["compliance_by_bu"] = [b for b in ctx["compliance_by_bu"] if b["bu"] == bu_filter]
-            return ctx
-        return None
+            if self.dq_report:
+                ctx["data_quality"] = data_quality_brief(self.dq_report)
+        if ctx is None:
+            return None
+        return clean_context(ctx, _contains_injection)
 
     def answer_question(
         self,
@@ -156,6 +213,7 @@ class RoleAwareAiAssistant:
         ifcam_changes: list[dict[str, str]],
         bu_filter: str | None = None,
         ifcam_diagnostics: list[dict[str, Any]] | None = None,
+        spoken_language: str | None = None,
     ) -> dict[str, Any]:
         q_clean = clean_str(question)
         if session_role == "Finance":
@@ -181,22 +239,30 @@ class RoleAwareAiAssistant:
                     "answer": "Unavailable: active employee record not found in current scope."}
 
         deterministic = _deterministic_answer(session_role, ctx)
+        lang = detect_language(q_clean)
+        # Message vocal: la langue entendue par la reconnaissance vocale prime sur le texte (souvent court).
+        if spoken_language and lang.split("-")[0] != spoken_language:
+            lang = {"ar": "ar", "pt": "pt-BR", "fr": "fr", "en": "en"}.get(spoken_language, lang)
         spec, provider = get_provider()
         result: dict[str, Any] = {"allowed": True, "role": session_role, "answer": deterministic,
-                                  "llm_used": False, "model": spec, "grounded_data": ctx}
+                                  "llm_used": False, "model": spec, "grounded_data": ctx, "language": lang}
         if provider is None:
             return result
-        res = provider.complete(SYSTEM_PROMPT, render_user_prompt(ctx, q_clean))
+        hint = LANG_NAMES[lang]
+        if lang == "ar-TN":
+            hint += ", Arabizi (Latin letters and digits)" if uses_latin_script(q_clean) else ", Arabic script"
+        res = provider.complete(SYSTEM_PROMPT, render_user_prompt(ctx, q_clean, hint))
         result["latency_s"] = round(res.latency_s, 3)
-        if res.error or not res.text or res.stop_reason == "refusal":
+        text = extract_answer(res.text)
+        if res.error or not text or res.stop_reason == "refusal":
             result["fallback_reason"] = res.error or res.stop_reason or "empty answer"
             return result
-        bad = unsupported_numbers(res.text, ctx, q_clean)
+        bad = unsupported_numbers(text, ctx, q_clean)
         if bad:
             # Garde-fou: un chiffre absent des données autorisées = réponse rejetée.
             result["fallback_reason"] = f"ungrounded numbers {bad[:5]}"
             return result
-        result["answer"] = res.text
+        result["answer"] = text
         result["llm_used"] = True
         return result
 
@@ -241,9 +307,16 @@ class RoleAwareAiAssistant:
             if actor_pid and a.person_id == actor_pid and a.is_completed
         }
 
-        raw_tokens = re.findall(r"[a-zA-ZÀ-ÿ0-9]{3,}", q_clean.lower())
-        role_tokens = re.findall(r"[a-zA-ZÀ-ÿ0-9]{3,}", f"{emp.role} {emp.job_title}".lower()) if emp else []
-        query_tokens = set(raw_tokens)
+        query_tokens = search_tokens(q_clean)
+        role_text, role_label = "", "role/title"
+        if emp:
+            role_text = f"{emp.role} {emp.job_title}".strip()
+            if not emp.role:
+                sg = self._sugg_idx.get((emp.primary_email or "").lower(), {}).get("Role")
+                if sg:  # ranking hint only, stated in the reason
+                    role_text = f"{sg['suggested']} {emp.job_title}".strip()
+                    role_label = "suggested role, unconfirmed"
+        role_tokens = search_tokens(role_text)
 
         scored_courses: list[tuple[float, dict[str, Any], list[str]]] = []
         for c in self.wf_engine.catalogue.values():
@@ -262,7 +335,7 @@ class RoleAwareAiAssistant:
             if not provider or not url:
                 continue
 
-            haystack = f"{cid} {title} {category} {provider}".lower()
+            haystack = search_tokens(f"{cid} {title} {category} {provider}")
             score = 0.0
             reasons: list[str] = []
 
@@ -274,7 +347,7 @@ class RoleAwareAiAssistant:
             matched_r = [t for t in set(role_tokens) if t in haystack]
             if matched_r and session_role == "Employee":
                 score += 1.0 * len(matched_r)
-                reasons.append(f"Aligned with role/title ({', '.join(sorted(matched_r))})")
+                reasons.append(f"Aligned with {role_label} ({', '.join(sorted(matched_r))})")
 
             if cid not in already_completed_ids:
                 score += 0.5

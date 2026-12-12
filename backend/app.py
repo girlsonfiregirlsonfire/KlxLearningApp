@@ -3,8 +3,11 @@ from __future__ import annotations
 import csv
 import dataclasses
 import io
+import json
 import os
 import secrets
+import threading
+import time
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -13,12 +16,17 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
 from ai_assistant import RoleAwareAiAssistant
 from compliance import BusinessRulesConfig, ComplianceAndKpiEngine
+import data_quality as dq
+import hr_import
+import insights
+import speech
 from identity import IdentityAndActivityEngine
 from ifcam_sync import IfcamSyncEngine, clean_str, write_ifcam_outputs
 from persistence import StateStore
@@ -230,6 +238,22 @@ class HubRuntime:
         self.ref_dir, self.comp_dir, self.out_dir = _resolve_paths()
         project_root = Path(os.environ.get("KLX_PROJECT_ROOT", Path(__file__).resolve().parent.parent))
         self.store = StateStore.from_env(project_root)
+        # Fichiers employés mis à jour chaque semaine: la version active vient du registre d'import.
+        self.imports = hr_import.ImportRegistry.from_env(project_root, {
+            "hr": self.ref_dir / "KLx360_Employee_ 18 Nov 2026 15_15.xlsx",
+            "history": self.comp_dir / "Employee_Contract_History.csv",
+            "movements": self.comp_dir / "Employee_Movements.csv",
+            # Fichiers formation mis à jour régulièrement (instantané ou export par période).
+            "ifcam": self.ref_dir / "20261118_Extract_IFCAM - Copia.csv",
+            "linkedin": self.ref_dir / "LinkedIn_LearnerDetail_30Sep2026-31Oct2026.csv",
+            "pluralsight": self.ref_dir / "Pluralsight_CourseSummary_202610.csv",
+            "supp": self.comp_dir / "Supplementary_Learning_Activity.csv",
+            "catalogue": self.comp_dir / "Training_Catalogue.csv",
+            "pifor_map": self.comp_dir / "PIFOR_Course_Mapping.csv",
+            "pifor_list": self.ref_dir / "IFCAM_PIFOR_Training_List_2026.xlsx",
+        })
+        self.imports.extra_checks = self.import_context_checks
+        self.reload_lock = threading.RLock()
         self.snapshots = SnapshotManager()
         self.state: ApplicationState | None = None
         self.isolated_state: ApplicationState | None = None
@@ -252,24 +276,28 @@ class HubRuntime:
         cols_28 = read_ifcam_spec_columns(self.ref_dir / "DetailsColonnes_FichierFluxAnnuaireIFCAM.xlsx")
         df_prev, d = load_csv_auto(self.ref_dir / "generic_KLx_AC_PIFOR_20261106.csv", sep=";")
         diags.extend(d)
-        df_hr, d = load_excel_sheet(self.ref_dir / "KLx360_Employee_ 18 Nov 2026 15_15.xlsx", "Sheet1")
+        df_hr, d = hr_import.load_frame("hr", self.imports.active_path("hr"))
         diags.extend(d)
         df_struct, d = load_excel_sheet(self.ref_dir / "Referencial_IFCAM_Structure_2026.xlsx", "Sheet1")
         diags.extend(d)
-        df_pifor_list, d = load_excel_sheet(self.ref_dir / "IFCAM_PIFOR_Training_List_2026.xlsx")
+        df_pifor_list, d = hr_import.load_frame("pifor_list", self.imports.active_path("pifor_list"))
         diags.extend(d)
-        df_ifcam, d = load_csv_auto(self.ref_dir / "20261118_Extract_IFCAM - Copia.csv", sep=";")
+        df_ifcam, d = hr_import.load_frame("ifcam", self.imports.active_path("ifcam"))
         diags.extend(d)
-        df_li, d = load_csv_auto(self.ref_dir / "LinkedIn_LearnerDetail_30Sep2026-31Oct2026.csv", sep=",")
+        # Exports par période: toutes les périodes importées, chaque ligne garde son fichier d'origine.
+        df_li, d = hr_import.load_period_frames("linkedin", self.imports.period_files("linkedin"))
         diags.extend(d)
-        df_ps, d = load_csv_auto(self.ref_dir / "Pluralsight_CourseSummary_202610.csv", sep=",")
+        df_ps, d = hr_import.load_period_frames("pluralsight", self.imports.period_files("pluralsight"))
         diags.extend(d)
 
-        df_hist, d = load_csv_auto(self.comp_dir / "Employee_Contract_History.csv", sep=",")
+        df_hist, d = hr_import.load_frame("history", self.imports.active_path("history"))
         diags.extend(d)
-        df_mov, d = load_csv_auto(self.comp_dir / "Employee_Movements.csv", sep=",")
+        df_mov_all, d = hr_import.load_frame("movements", self.imports.active_path("movements"))
         diags.extend(d)
-        df_pifor_map, d = load_csv_auto(self.comp_dir / "PIFOR_Course_Mapping.csv", sep=",")
+        # Mouvements déjà contenus dans l'extraction RH (ou nouvel arrivant déjà présent): jamais appliqués deux fois.
+        df_mov, d = hr_import.effective_movements(df_mov_all, df_hr, self.imports.active_extract("hr"))
+        diags.extend(d)
+        df_pifor_map, d = hr_import.load_frame("pifor_map", self.imports.active_path("pifor_map"))
         diags.extend(d)
         df_asg, d = load_csv_auto(self.comp_dir / "Training_Assignments.csv", sep=",")
         diags.extend(d)
@@ -281,9 +309,9 @@ class HubRuntime:
         diags.extend(d)
         df_access, d = load_csv_auto(self.comp_dir / "Platform_Access.csv", sep=",")
         diags.extend(d)
-        df_supp, d = load_csv_auto(self.comp_dir / "Supplementary_Learning_Activity.csv", sep=",")
+        df_supp, d = hr_import.load_frame("supp", self.imports.active_path("supp"))
         diags.extend(d)
-        df_cat, d = load_csv_auto(self.comp_dir / "Training_Catalogue.csv", sep=",")
+        df_cat, d = hr_import.load_frame("catalogue", self.imports.active_path("catalogue"))
         diags.extend(d)
         df_paths, d = load_csv_auto(self.comp_dir / "Learning_Paths.csv", sep=",")
         diags.extend(d)
@@ -302,6 +330,8 @@ class HubRuntime:
             "df_ps": df_ps,
             "df_hist": df_hist,
             "df_mov": df_mov,
+            "df_mov_all": df_mov_all,
+            "source_files": {k: ", ".join(f.name for f in self.imports.active_files(k)) for k in hr_import.KINDS},
             "df_pifor_map": df_pifor_map,
             "df_asg": df_asg,
             "df_reqs": df_reqs,
@@ -426,6 +456,71 @@ class HubRuntime:
         st.workflows.track_compliance_transitions(summaries, st.identity)
         return summaries
 
+    def reload_sources(self) -> ApplicationState:
+        """Re-read the source files after an import and recalculate, keeping config and every workflow.
+        Same path as a restart: new baseline from the files, then the saved work on top."""
+        with self.reload_lock:
+            old = self.state
+            self._raw_cache = {}
+            _DQ_CACHE.clear()
+            st = self.initialize_baseline(write_files=True)
+            if old is not None:
+                from_file = st.workflows.catalogue
+                st.workflows = old.workflows
+                st.workflows.catalogue = hr_import.merge_catalogue(
+                    from_file, old.workflows.catalogue, self.catalogue_edited_in_app(old))
+                st.config = old.config
+                self.recalculate_state(st)
+            self.isolated_state = None
+            self.store.save(st.config, st.workflows)
+            return st
+
+    @staticmethod
+    def catalogue_edited_in_app(st: ApplicationState | None) -> set[str]:
+        if st is None:
+            return set()
+        return {e.entity_id for e in st.workflows.audit_log
+                if e.action in hr_import.CATALOGUE_APP_ACTIONS and e.entity_type == "Course"}
+
+    def import_context_checks(self, kind: str, cmp: dict[str, Any]) -> list[str]:
+        """Warnings that need the application state; shown in the preview, they also stop the automatic import."""
+        if kind != "catalogue" or self.state is None:
+            return []
+        edited = {c.lower(): c for c in self.catalogue_edited_in_app(self.state)}
+        keys = cmp.get("changed_keys", {})
+        touched = sorted({edited[k] for k in keys.get("modified", []) + keys.get("removed", []) if k in edited})
+        if not touched:
+            return []
+        return [f"{len(touched)} course(s) changed by this file were edited in the application "
+                f"({', '.join(touched[:5])}): the application version is kept for them."]
+
+    def apply_import(self, candidate_id: str, actor: str, role: str) -> dict[str, Any]:
+        with self.reload_lock:
+            def counts(state: ApplicationState | None) -> dict[str, int | None]:
+                if state is None:
+                    return {"active_people": None, "learning_records": None, "completed_records": None}
+                acts = state.identity.activities
+                return {"active_people": sum(1 for e in state.identity.employees.values() if e.is_active),
+                        "learning_records": len(acts), "completed_records": sum(1 for a in acts if a.is_completed)}
+
+            before = counts(self.state)
+            entry = self.imports.apply(candidate_id, actor)
+            st = self.reload_sources()
+            after = counts(st)
+            entry["active_headcount"] = {"before": before["active_people"], "after": after["active_people"]}
+            entry["learning_records"] = {"before": before["learning_records"], "after": after["learning_records"],
+                                         "completed_before": before["completed_records"],
+                                         "completed_after": after["completed_records"]}
+            action = "IMPORT_TRAINING_FILE" if entry.get("group") == "training" else "IMPORT_EMPLOYEE_FILE"
+            st.workflows.record_audit(actor, role, action, entry["kind"], entry["import_id"], {
+                "file": entry["name"], "sha256": entry["sha256"], "extract_date": entry.get("extract_date"),
+                "period": entry.get("period"), "previous": entry.get("previous"),
+                "changes": entry.get("changes_summary"), "active_headcount": entry["active_headcount"],
+                "learning_records": entry["learning_records"], "warnings": entry.get("warnings", []),
+            })
+            self.store.save(st.config, st.workflows)
+            return entry
+
 
 runtime = HubRuntime()
 
@@ -433,7 +528,54 @@ runtime = HubRuntime()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     on_startup()
+    stop = threading.Event()
+    hours = float(os.environ.get("KLX_IMPORT_INTERVAL_HOURS", "24") or 0)
+    if hours > 0:
+        threading.Thread(target=_import_scheduler, args=(stop, hours), daemon=True, name="hr-import").start()
+    threading.Thread(target=speech.warm_up, daemon=True, name="stt-warmup").start()
     yield
+    stop.set()
+
+
+IMPORT_STATUS: dict[str, Any] = {"last_check": None, "next_check": None, "interval_hours": None, "last_result": None}
+
+
+def run_inbox_check(actor: str = "scheduler", role: str = "System") -> list[dict[str, Any]]:
+    """Preview every file waiting in the inbox; apply on its own only a file with no error and no warning.
+    Anything else waits in Pending for Training, who is notified."""
+    st = runtime._require_state(isolated=False)
+    results = []
+    for cand in runtime.imports.scan_inbox(st.config.reference_date, actor=actor):
+        if hr_import.auto_apply_allowed(cand):
+            entry = runtime.apply_import(cand["candidate_id"], actor, role)
+            results.append({"name": cand["name"], "status": "applied", "import_id": entry["import_id"]})
+        else:
+            results.append({"name": cand["name"], "status": cand["status"]})
+            if cand["status"] in {"ready", "rejected"}:
+                st = runtime._require_state(isolated=False)
+                for em in {e for e in [DEMO_SESSIONS.get("Training")] if e}:
+                    st.workflows.push_notification(
+                        em, "Training", "import_review",
+                        f"Data file to review: {cand['name']}",
+                        ("Waiting for your review before import." if cand["status"] == "ready"
+                         else "Rejected: " + "; ".join(cand["errors"][:2])),
+                        cand["candidate_id"], f"IMPORT|{cand['candidate_id']}")
+                runtime.store.save(st.config, st.workflows)
+    IMPORT_STATUS["last_check"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    IMPORT_STATUS["last_result"] = results
+    return results
+
+
+def _import_scheduler(stop: threading.Event, hours: float) -> None:
+    IMPORT_STATUS["interval_hours"] = hours
+    while not stop.is_set():
+        IMPORT_STATUS["next_check"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + hours * 3600))
+        if stop.wait(hours * 3600):
+            return
+        try:
+            run_inbox_check()
+        except Exception as exc:  # never let the scheduler die silently
+            IMPORT_STATUS["last_result"] = [{"status": "error", "message": str(exc)}]
 
 
 app = FastAPI(title="KLX Learning Hub API", version="4.0", lifespan=lifespan)
@@ -550,6 +692,7 @@ def health() -> dict[str, Any]:
         "persisted_state": runtime.store.exists(),
         "active_employees": sum(1 for e in st.identity.employees.values() if e.is_active),
         "activities_count": len(st.identity.activities),
+        "speech": speech.status(),
     }
 
 
@@ -682,6 +825,86 @@ def ifcam_summary(session: Session = Depends(current_session), isolated: bool = 
     }
 
 
+def _plain(v: Any) -> Any:
+    """Valeur JSON lisible: NaN/NaT -> None, dates -> ISO, le reste tel quel ou en texte."""
+    if v is None:
+        return None
+    try:
+        if v != v:  # NaN / NaT
+            return None
+    except Exception:
+        pass
+    if hasattr(v, "isoformat"):
+        return v.isoformat()[:10] if getattr(v, "hour", 0) in (0, 12) else v.isoformat()
+    if isinstance(v, (bool, int, float, str)):
+        return v
+    return str(v)
+
+
+@app.get("/api/ifcam/trace")
+def ifcam_trace(
+    external_id: str = Query(..., min_length=1),
+    session: Session = Depends(current_session),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    """AT14: trace d'un enregistrement de l'annuaire IFCAM jusqu'à ses sources: valeur précédente
+    (annuaire fourni), ligne RH retenue (fichier + ligne), mouvements appliqués et diff champ par champ."""
+    require_role(session, "Training")
+    st = runtime._require_state(isolated=isolated)
+    raw = runtime._raw_cache or runtime._load_all_sources()
+    xid = external_id.strip()
+
+    current = next((r for r in st.ifcam_directory if r.get("ExternalId") == xid), None)
+    changes = [r for r in st.ifcam_change_report if r.get("ExternalId") == xid]
+    df_prev = raw["df_prev"]
+    prev_col = "ExternalID" if "ExternalID" in df_prev.columns else "ExternalId"
+    prev_rows = df_prev[df_prev[prev_col].astype(str).str.strip() == xid]
+    previous = {k: _plain(v) for k, v in prev_rows.iloc[0].items()} if len(prev_rows) else None
+    if current is None and previous is None and not changes:
+        raise HTTPException(status_code=404, detail=f"ExternalId {xid} is in neither the previous nor the generated directory")
+
+    codes = {clean_str((current or {}).get("Code"))} - {""}
+    emails = {clean_str((current or {}).get("Mail")).lower(), clean_str((previous or {}).get("Email")).lower()} - {""}
+    df_hr = raw["df_hr"]
+    hr_match = df_hr[
+        df_hr["Internal KLx"].astype(str).str.strip().isin(codes)
+        | df_hr["External KLx"].astype(str).str.strip().isin(codes)
+        | df_hr["Email K Lx"].astype(str).str.strip().str.lower().isin(emails)
+    ]
+    hr_fields = ["Full Name", "Employee Type", "Internal KLx", "External KLx", "Business Unit", "Team", "Email K Lx",
+                 "Job Title", "Role", "Manager", "Manager Email", "Entry Date", "Internalization Date", "Leave Date", "Is Active"]
+    hr_rows = [
+        {"source_file": raw.get("source_files", {}).get("hr", "KLx360 Employee"), "source_row": int(r["_row_number"]),
+         **{f: _plain(r.get(f)) for f in hr_fields}}
+        for _, r in hr_match.iterrows()
+    ]
+
+    df_mov = raw.get("df_mov_all", raw["df_mov"])
+    mov_rows = []
+    for idx, m in df_mov.iterrows():
+        before_id = clean_str(m.get("EmployeeExternalIDBefore"))
+        before_mail = clean_str(m.get("EmployeeEmailBefore")).lower()
+        after = clean_str(m.get("AfterJSON"))
+        if before_id == xid or (before_mail and before_mail in emails) or any(c and c in after for c in codes):
+            mov_rows.append({
+                "source_file": raw.get("source_files", {}).get("movements", "Employee_Movements.csv"), "source_row": int(idx) + 2,
+                "MovementID": clean_str(m.get("MovementID")), "Scenario": clean_str(m.get("Scenario")),
+                "EffectiveDate": clean_str(m.get("EffectiveDate")), "BeforeJSON": clean_str(m.get("BeforeJSON")),
+                "AfterJSON": after, "applied": clean_str(m.get("MovementID")) in (st.applied_movement_ids or set()),
+            })
+
+    diagnostics = [d for d in st.ifcam_diagnostics if clean_str(d.get("external_id")) == xid]
+    return {
+        "external_id": xid,
+        "current": current,
+        "previous": previous,
+        "changes": changes,
+        "hr_rows": hr_rows,
+        "movements": mov_rows,
+        "diagnostics": diagnostics,
+    }
+
+
 @app.get("/api/ifcam/export/{kind}")
 def ifcam_export(kind: str, session: Session = Depends(current_session)) -> FileResponse:
     """AT03/AT16: téléchargement du CSV 28 colonnes et du Change Report générés au baseline."""
@@ -718,10 +941,12 @@ def get_kpis(
     bu: str | None = Query(None),
     provider_type: str | None = Query(None),
     employee_email: str | None = Query(None),
+    filters: str | None = Query(None, max_length=4000),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
     if session.role == "Finance":
         raise HTTPException(status_code=403, detail="Finance role does not have access to executive learning KPIs")
+    flt = _parse_filters(filters)
     st = runtime._require_state(isolated=isolated)
     comp_engine, summaries = _compute_summaries(st)
 
@@ -732,6 +957,9 @@ def get_kpis(
         if not t_pid or (scope_pids is not None and t_pid not in scope_pids):
             raise HTTPException(status_code=403, detail="Access denied to requested employee record")
         scope_pids = {t_pid}
+    if flt:
+        base = scope_pids if scope_pids is not None else set(st.identity.employees)
+        scope_pids = _filter_pids(st, summaries, base, flt)
 
     pt = (provider_type or "").strip().lower() or None
     if pt not in {None, "internal", "external"}:
@@ -745,8 +973,52 @@ def get_kpis(
         provider_type_filter=pt,
         person_ids_scope=scope_pids,
     )
-    kpis["scope"] = {"role": session.role, "bu": bu or None, "provider_type": pt, "employee_email": employee_email}
+    kpis["scope"] = {"role": session.role, "bu": bu or None, "provider_type": pt, "employee_email": employee_email,
+                     "filters": {k: sorted(v) for k, v in flt.items()}}
     return kpis
+
+
+# Colonnes filtrables du tableau de bord (Manager et Training), appliquées aux KPI et à la liste.
+DASHBOARD_FILTERS: dict[str, tuple[str, Any]] = {
+    "bu": ("Business unit", lambda e, s: (e.primary_bu if e.bu_supported else "Unknown") if e else (s.primary_bu or "Unknown")),
+    "team": ("Team", lambda e, s: (e.team if e else "") or "Not set"),
+    "employee_type": ("Employee type", lambda e, s: (e.employee_type if e else "") or "Not set"),
+    "role": ("Role", lambda e, s: (e.role if e else "") or "Not set"),
+    "job_title": ("Job title", lambda e, s: (e.job_title if e else "") or "Not set"),
+    "manager": ("Manager", lambda e, s: (e.manager_name or e.manager_email if e else "") or "Not set"),
+}
+
+
+def _parse_filters(filters: str | None) -> dict[str, set[str]]:
+    """filters = JSON {"team": ["A", "B"], "status": ["At Risk"]}; unknown columns are refused."""
+    if not filters:
+        return {}
+    try:
+        raw = json.loads(filters)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="filters must be JSON") from exc
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail="filters must be a JSON object")
+    out: dict[str, set[str]] = {}
+    for k, v in raw.items():
+        if k not in DASHBOARD_FILTERS:
+            raise HTTPException(status_code=400, detail=f"Unknown filter column '{k}'")
+        vals = {str(x) for x in (v if isinstance(v, list) else [v]) if str(x)}
+        if vals:
+            out[k] = vals
+    return out
+
+
+def _filter_pids(st: ApplicationState, summaries: dict[str, Any], pids: set[str],
+                 flt: dict[str, set[str]]) -> set[str]:
+    if not flt:
+        return pids
+    keep = set()
+    for pid in pids:
+        e, s = st.identity.employees.get(pid), summaries.get(pid)
+        if all(DASHBOARD_FILTERS[k][1](e, s) in vals for k, vals in flt.items()):
+            keep.add(pid)
+    return keep
 
 
 def _person_row(st: ApplicationState, s: Any) -> dict[str, Any]:
@@ -757,6 +1029,12 @@ def _person_row(st: ApplicationState, s: Any) -> dict[str, Any]:
         "email": s.email,
         "primary_bu": s.primary_bu,
         "job_title": emp.job_title if emp else "",
+        "team": emp.team if emp else "",
+        "employee_type": emp.employee_type if emp else "",
+        "category": emp.category if emp else "",
+        "role": emp.role if emp else "",
+        "manager": (emp.manager_name or emp.manager_email) if emp else "",
+        "entry_date": _iso(emp.entry_date) if emp else "",
         "status": s.status,
         "obligations_total": s.obligations_total,
         "obligations_compliant": s.obligations_compliant,
@@ -778,13 +1056,15 @@ def list_people(
     bu: str | None = Query(None),
     status: str | None = Query(None),
     q: str | None = Query(None),
+    filters: str | None = Query(None, max_length=4000),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
     if session.role == "Finance":
         raise HTTPException(status_code=403, detail="Finance role cannot view employee learning profiles")
+    flt = _parse_filters(filters)
     st = runtime._require_state(isolated=isolated)
     _, summaries = _compute_summaries(st)
-    allowed_pids = _scope_pids(st, session, summaries)
+    allowed_pids = _filter_pids(st, summaries, _scope_pids(st, session, summaries), flt)
 
     if target_email:
         t_pid = st.identity.resolve_email(target_email)
@@ -806,6 +1086,31 @@ def list_people(
             continue
         items.append(_person_row(st, s))
     return {"count": len(items), "items": items}
+
+
+@app.get("/api/dashboard/filters")
+def dashboard_filter_options(
+    session: Session = Depends(current_session),
+    bu: str | None = Query(None),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    """Filterable columns and their possible values (with counts) inside the caller's own scope only."""
+    if session.role not in {"Manager", "Training"}:
+        raise HTTPException(status_code=403, detail="Dashboard filters are available to Manager and Training")
+    st = runtime._require_state(isolated=isolated)
+    _, summaries = _compute_summaries(st)
+    pids = [p for p in _scope_pids(st, session, summaries) if p in summaries]
+    if bu:
+        pids = [p for p in pids if summaries[p].primary_bu == bu]
+    columns = []
+    for key, (label, fn) in DASHBOARD_FILTERS.items():
+        counts: dict[str, int] = {}
+        for pid in pids:
+            v = fn(st.identity.employees.get(pid), summaries.get(pid))
+            counts[v] = counts.get(v, 0) + 1
+        columns.append({"key": key, "label": label,
+                        "values": [{"value": v, "count": n} for v, n in sorted(counts.items(), key=lambda x: (-x[1], x[0]))]})
+    return {"people": len(pids), "columns": columns}
 
 
 @app.get("/api/people/profile")
@@ -1250,6 +1555,11 @@ def ai_ask(
     session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
+    return _answer(session, payload.question, payload.bu_filter, isolated)
+
+
+def _answer(session: Session, question: str, bu_filter: str | None, isolated: bool,
+            spoken_language: str | None = None) -> dict[str, Any]:
     r, em = session.role, session.email
     st = runtime._require_state(isolated=isolated)
     raw = runtime._raw_cache or runtime._load_all_sources()
@@ -1261,19 +1571,53 @@ def ai_ask(
         list(st.workflows.certifications.values()),
         raw["df_cat"],
     )
-    assistant = RoleAwareAiAssistant(st.identity, comp_engine, st.workflows)
+    assistant = RoleAwareAiAssistant(st.identity, comp_engine, st.workflows, dq_report=_dq_report())
     res = assistant.answer_question(
         session_role=r,
         session_email=em,
-        question=payload.question,
+        question=question,
         summaries=summaries,
         ifcam_changes=st.ifcam_change_report,
         ifcam_diagnostics=st.ifcam_diagnostics,
-        bu_filter=payload.bu_filter,
+        bu_filter=bu_filter,
+        spoken_language=spoken_language,
     )
     if not res["allowed"]:
         raise HTTPException(status_code=403, detail=res["answer"])
     return res
+
+
+MAX_VOICE_BYTES = 10 * 1024 * 1024
+
+
+@app.post("/api/ai/voice")
+async def ai_voice(
+    request: Request,
+    session: Session = Depends(current_session),
+    bu_filter: str | None = Query(None),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    """Message vocal: le corps de la requête est l'audio brut (webm/ogg/opus…), transcrit sur le serveur
+    (Whisper, langue détectée automatiquement), puis traité exactement comme une question écrite."""
+    if session.role == "Finance":
+        raise HTTPException(status_code=403, detail="Access denied: Finance role is restricted to applicable paid approval workflows.")
+    if not speech.enabled():
+        raise HTTPException(status_code=503, detail="Voice messages are turned off on this server (KLX_STT_MODEL=none)")
+    data = await request.body()
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty voice message")
+    if len(data) > MAX_VOICE_BYTES:
+        raise HTTPException(status_code=413, detail="Voice message too large (10 MB maximum)")
+    try:
+        stt = await run_in_threadpool(speech.transcribe, data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Speech recognition unavailable: {exc}") from exc
+    if not stt["text"]:
+        raise HTTPException(status_code=422, detail="No speech was recognised in the voice message")
+    res = await run_in_threadpool(_answer, session, stt["text"], bu_filter, isolated, stt["language"])
+    return {**res, "transcript": stt["text"], "speech": stt}
 
 
 @app.get("/api/notifications")
@@ -1314,9 +1658,120 @@ def list_audit(session: Session = Depends(current_session), isolated: bool = Que
     return {"count": len(events), "items": [e.__dict__ for e in events[-100:]]}
 
 
+_DQ_CACHE: dict[str, Any] = {}
+
+
+def _dq_report() -> dict[str, Any]:
+    """Data-quality report on the supplied sources. Sources are read-only, so it is cached per load."""
+    raw = runtime._raw_cache or runtime._load_all_sources()
+    if _DQ_CACHE.get("raw_id") != id(raw):
+        st = runtime._require_state(isolated=False)
+        _DQ_CACHE.clear()
+        _DQ_CACHE.update(raw_id=id(raw), report=dq.build_report(raw, st.config.reference_date))
+    return _DQ_CACHE["report"]
+
+
+def _csv_response(rows: list[dict[str, Any]], cols: list[str], filename: str) -> StreamingResponse:
+    buf = io.StringIO()
+    buf.write("\ufeff")
+    w = csv.DictWriter(buf, fieldnames=cols, delimiter=",", lineterminator="\r\n", extrasaction="ignore")
+    w.writeheader()
+    for r in rows:
+        w.writerow({c: ("" if r.get(c) is None else r.get(c)) for c in cols})
+    buf.seek(0)
+    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv; charset=utf-8",
+                             headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+# ------------------------------------------------------------------ weekly employee-file imports (Training)
+
+
+def _import_view() -> dict[str, Any]:
+    reg = runtime.imports
+    st = runtime._require_state(isolated=False)
+    return {
+        "active": [f.to_dict() for k in hr_import.KINDS for f in reg.active_files(k)],
+        "pending": reg.pending(),
+        "history": list(reversed(reg.data["history"][-50:])),
+        "inbox": str(reg.inbox),
+        "schedule": IMPORT_STATUS,
+        "active_headcount": sum(1 for e in st.identity.employees.values() if e.is_active),
+        "reference_date": st.config.reference_date.isoformat(),
+        "auto_apply_rule": "The weekly check applies a file on its own only when it has no error and no warning; "
+                           "otherwise it waits here for review.",
+    }
+
+
+@app.get("/api/imports")
+def imports_overview(session: Session = Depends(current_session)) -> dict[str, Any]:
+    require_role(session, "Training")
+    return _import_view()
+
+
+@app.post("/api/imports/upload")
+async def imports_upload(request: Request, filename: str = Query(..., min_length=3, max_length=200),
+                         session: Session = Depends(current_session)) -> dict[str, Any]:
+    """Upload one employee or training file as the raw request body; it is validated and compared, never applied here."""
+    require_role(session, "Training")
+    body = await request.body()
+    if not body:
+        raise HTTPException(status_code=400, detail="Empty file")
+    if len(body) > hr_import.MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File too large")
+    safe = Path(filename).name
+    incoming = runtime.imports.root / "incoming"
+    incoming.mkdir(parents=True, exist_ok=True)
+    tmp = incoming / f"{secrets.token_hex(6)}_{safe}"
+    tmp.write_bytes(body)
+    try:
+        st = runtime._require_state(isolated=False)
+        cand = runtime.imports.preview(tmp, st.config.reference_date, original_name=safe, actor=session.email)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return cand
+
+
+@app.post("/api/imports/scan")
+def imports_scan(session: Session = Depends(current_session)) -> dict[str, Any]:
+    """Check the inbox folder now (same rules as the weekly check)."""
+    require_role(session, "Training")
+    res = run_inbox_check(actor=session.email, role="Training")
+    return {"results": res, **_import_view()}
+
+
+@app.post("/api/imports/{candidate_id}/apply")
+def imports_apply(candidate_id: str, session: Session = Depends(current_session)) -> dict[str, Any]:
+    require_role(session, "Training")
+    try:
+        entry = runtime.apply_import(candidate_id, session.email, "Training")
+    except KeyError:
+        raise HTTPException(status_code=404, detail="No pending file with this id")
+    return {"applied": entry, **_import_view()}
+
+
+@app.post("/api/imports/{candidate_id}/discard")
+def imports_discard(candidate_id: str, session: Session = Depends(current_session)) -> dict[str, Any]:
+    require_role(session, "Training")
+    runtime.imports.discard(candidate_id, session.email)
+    return _import_view()
+
+
+@app.get("/api/imports/changes.csv")
+def imports_changes_csv(id: str = Query(...), session: Session = Depends(current_session)) -> StreamingResponse:
+    """Field-level changes of a pending file (candidate id) or of an applied import (import id)."""
+    require_role(session, "Training")
+    reg = runtime.imports
+    cand = reg.data["pending"].get(id) or reg.report(Path(id).name)
+    if not cand or not cand.get("changes"):
+        raise HTTPException(status_code=404, detail="No change report for this id")
+    return _csv_response(cand["changes"]["samples"], ["change", "key", "name", "row", "field", "before", "after"],
+                         f"employee_changes_{Path(id).name}.csv")
+
+
 @app.get("/api/export/compliance.csv")
 def export_compliance_csv(
     session: Session = Depends(current_session),
+    filters: str | None = Query(None, max_length=4000),
     isolated: bool = Query(False),
 ) -> StreamingResponse:
     r, em = session.role, session.email
@@ -1341,6 +1796,8 @@ def export_compliance_csv(
         allowed_pids.update(st.identity.direct_reports.get(actor_pid, []))
     elif r == "Training":
         allowed_pids = set(summaries.keys())
+    if r in {"Manager", "Training"}:  # same column filters as the dashboard
+        allowed_pids = _filter_pids(st, summaries, allowed_pids, _parse_filters(filters))
 
     buf = io.StringIO()
     cols = ["person_id", "primary_bu", "status", "obligations_total", "obligations_compliant", "obligations_at_risk", "obligations_non_compliant"]
@@ -1376,7 +1833,7 @@ def ai_suggest_catalogue(
         list(st.workflows.certifications.values()),
         raw["df_cat"],
     )
-    assistant = RoleAwareAiAssistant(st.identity, comp_engine, st.workflows)
+    assistant = RoleAwareAiAssistant(st.identity, comp_engine, st.workflows, dq_report=_dq_report())
     res = assistant.recommend_catalogue_with_ai(
         session_role=r,
         session_email=em,
@@ -1388,3 +1845,214 @@ def ai_suggest_catalogue(
     if not res["allowed"]:
         raise HTTPException(status_code=403, detail=res["explanation"])
     return res
+
+
+# ==================================================================================================
+# Insights: parcours de mobilité, simulateur d'audit, météo de conformité, organigramme
+# ==================================================================================================
+
+
+def _mobility_scope(st: ApplicationState, session: Session, cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Training: tout; Manager: personnes qui arrivent chez lui ou ses rapports directs; Employee: soi."""
+    if session.role == "Training":
+        return cases
+    actor_pid = st.identity.resolve_email(session.email) or ""
+    if session.role == "Manager":
+        reports = set(st.identity.direct_reports.get(actor_pid, []))
+        return [c for c in cases if c["new_manager_person_id"] == actor_pid or c["person_id"] in reports]
+    if session.role == "Employee":
+        return [c for c in cases if c["person_id"] == actor_pid]
+    return []
+
+
+def _mobility_cases(st: ApplicationState, session: Session) -> list[dict[str, Any]]:
+    if session.role == "Finance":
+        raise HTTPException(status_code=403, detail="Finance role cannot view employee learning profiles")
+    raw = runtime._raw_cache or runtime._load_all_sources()
+    cases = insights.mobility_cases(
+        st.identity, raw["df_mov_all"], raw["df_pifor_list"], raw["df_pifor_map"],
+        st.workflows.catalogue, st.workflows.assignments, st.config.reference_date,
+        st.config.default_initial_deadline_days,
+    )
+    return _mobility_scope(st, session, cases)
+
+
+@app.get("/api/mobility")
+def list_mobility(session: Session = Depends(current_session), isolated: bool = Query(False)) -> dict[str, Any]:
+    """Parcours de mobilité: pour chaque mouvement RH, les formations exigées par le nouveau profil (règles PIFOR)."""
+    st = runtime._require_state(isolated=isolated)
+    cases = _mobility_cases(st, session)
+    return {
+        "reference_date": st.config.reference_date.isoformat(),
+        "count": len(cases),
+        "upcoming": sum(1 for c in cases if c["upcoming"]),
+        "missing_trainings": sum(c["missing_count"] for c in cases),
+        "items": cases,
+    }
+
+
+class ArrivalKitPayload(BaseModel):
+    movement_id: str
+    course_ids: list[str] | None = None  # par défaut: toutes les formations encore manquantes
+
+
+@app.post("/api/mobility/arrival-kit")
+def send_arrival_kit(
+    payload: ArrivalKitPayload,
+    session: Session = Depends(current_session),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    """Crée les assignations obligatoires manquantes du nouveau profil et prévient le nouveau manager."""
+    require_role(session, "Training", "Manager")
+    st = runtime._require_state(isolated=isolated)
+    case = next((c for c in _mobility_cases(st, session) if c["movement_id"] == payload.movement_id), None)
+    if case is None:
+        raise HTTPException(status_code=404, detail="Movement not found in your scope")
+    wanted = set(payload.course_ids or [])
+    todo = [c for c in case["courses"] if c["status"] == "missing" and c["active_in_catalogue"]
+            and (not wanted or c["course_id"] in wanted)]
+    created: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    for c in todo:
+        try:
+            created.append(st.workflows.create_assignment(
+                actor_email=session.email,
+                actor_role=session.role,
+                employee_email=case["email"],
+                course_id=c["course_id"],
+                assign_type="Mandatory",
+                assigned_date=st.config.reference_date,
+                target_date=date.fromisoformat(c["suggested_target_date"]),
+                id_engine=st.identity,
+            ))
+        except (PermissionError, ValueError) as exc:
+            errors.append({"course_id": c["course_id"], "error": str(exc)})
+    if created:
+        st.workflows.record_audit(session.email, session.role, "ARRIVAL_KIT", "Movement", case["movement_id"], {
+            "employee": case["email"], "scenario": case["scenario"],
+            "courses": [a["CourseID"] for a in created],
+        })
+        if case["new_manager_email"] and case["new_manager_email"] != session.email:
+            st.workflows.push_notification(
+                recipient_email=case["new_manager_email"],
+                recipient_role="Manager",
+                category="arrival_kit",
+                title=f"Arrival kit ready for {case['full_name']}",
+                message=f"{len(created)} mandatory training(s) assigned for the new role ({case['scenario']}).",
+                entity_id=case["movement_id"],
+                dedup_key=f"KIT|{case['movement_id']}|{len(st.workflows.assignments)}",
+            )
+    return {"movement_id": case["movement_id"], "created_count": len(created), "created": created, "errors": errors}
+
+
+class AuditSimPayload(BaseModel):
+    sample_size: int = 25
+    seed: int | None = None
+
+
+def _audit_scope(st: ApplicationState, session: Session, summaries: dict[str, Any]) -> set[str]:
+    require_role(session, "Training", "Manager")
+    return _scope_pids(st, session, summaries)
+
+
+@app.post("/api/audit-sim")
+def run_audit_simulation(
+    payload: AuditSimPayload,
+    session: Session = Depends(current_session),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    """« Le régulateur arrive demain »: échantillon aléatoire reproductible et contrôle des preuves."""
+    st = runtime._require_state(isolated=isolated)
+    _, summaries = _compute_summaries(st)
+    scope = _audit_scope(st, session, summaries)
+    size = max(1, min(int(payload.sample_size), 200))
+    seed = payload.seed if payload.seed is not None else secrets.randbelow(1_000_000)
+    res = insights.audit_simulation(summaries, scope, st.workflows.certifications, st.identity,
+                                    st.config.reference_date, size, seed)
+    st.workflows.record_audit(session.email, session.role, "AUDIT_SIMULATION", "AuditSimulation", f"SIM-{seed}", {
+        "sample_size": res["sample_size"], "score": res["score"], "grade": res["grade"],
+        "findings": res["findings_by_severity"],
+    })
+    return res
+
+
+@app.get("/api/audit-sim/pack.csv")
+def audit_pack_csv(
+    seed: int = Query(...),
+    sample_size: int = Query(25, ge=1, le=200),
+    session: Session = Depends(current_session),
+    isolated: bool = Query(False),
+) -> StreamingResponse:
+    """Dossier de preuves du même tirage (même graine): une ligne par obligation contrôlée."""
+    st = runtime._require_state(isolated=isolated)
+    _, summaries = _compute_summaries(st)
+    scope = _audit_scope(st, session, summaries)
+    res = insights.audit_simulation(summaries, scope, st.workflows.certifications, st.identity,
+                                    st.config.reference_date, sample_size, seed)
+    buf = io.StringIO()
+    cols = ["full_name", "email", "team", "bu", "kind", "id", "title", "source", "target_date",
+            "training_status", "compliance_status", "verdict", "evidence", "issue"]
+    w = csv.DictWriter(buf, fieldnames=cols)
+    w.writeheader()
+    for p in res["people"]:
+        for o in p["obligations"]:
+            w.writerow({**{k: p[k] for k in ("full_name", "email", "team", "bu")}, **{k: o[k] for k in cols[4:]}})
+    return StreamingResponse(
+        iter(["\ufeff" + buf.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename=audit_pack_seed{seed}.csv"},
+    )
+
+
+@app.get("/api/forecast")
+def compliance_forecast(
+    session: Session = Depends(current_session),
+    group_by: str | None = Query(None),
+    weeks: int = Query(6, ge=1, le=12),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    """Météo de conformité: projection du taux de conformité semaine par semaine."""
+    if session.role == "Finance":
+        raise HTTPException(status_code=403, detail="Finance role cannot view learning compliance")
+    st = runtime._require_state(isolated=isolated)
+    _, summaries = _compute_summaries(st)
+    scope = _scope_pids(st, session, summaries)
+    default = {"Training": "team", "Manager": "person", "Employee": "person"}[session.role]
+    gb = group_by or default
+    if gb not in {"team", "bu", "person"}:
+        raise HTTPException(status_code=400, detail="group_by must be team, bu or person")
+    if gb == "person" and session.role == "Training":
+        raise HTTPException(status_code=400, detail="Training forecast is grouped by team or bu")
+    return insights.compliance_forecast(summaries, scope, st.identity, st.config.reference_date, gb, weeks)
+
+
+@app.get("/api/org-chart")
+def get_org_chart(
+    session: Session = Depends(current_session),
+    email: str | None = Query(None),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    """Organigramme type Teams. Noms, postes et équipes sont visibles par tous (annuaire);
+    le statut de conformité seulement pour les personnes du périmètre RBAC de la session."""
+    st = runtime._require_state(isolated=isolated)
+    _, summaries = _compute_summaries(st)
+    actor_pid = st.identity.resolve_email(session.email)
+    pid = st.identity.resolve_email(email) if email else actor_pid
+    if not pid or pid not in st.identity.employees:
+        raise HTTPException(status_code=404, detail="Person not found")
+    status_pids = _scope_pids(st, session, summaries) if session.role != "Finance" else set()
+    if session.role in {"Employee", "Manager"} and actor_pid:
+        status_pids = status_pids | {actor_pid}
+    res = insights.org_chart(st.identity, pid, summaries, status_pids)
+    res["me"] = actor_pid == pid
+    return res
+
+
+@app.get("/api/org-chart/search")
+def search_org_chart(
+    q: str = Query(..., max_length=100),
+    session: Session = Depends(current_session),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    st = runtime._require_state(isolated=isolated)
+    return {"items": insights.org_search(st.identity, q)}

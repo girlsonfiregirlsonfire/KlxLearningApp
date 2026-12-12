@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { BellRing, CheckCircle2, Clock, Download, Search, Users, AlertTriangle, X } from 'lucide-react';
+import { BarChart3, BellRing, Building2, CheckCircle2, Clock, Download, FileText, GraduationCap, PieChart, Search, ShieldCheck, Users, X } from 'lucide-react';
 import { useSession } from '../context/SessionContext';
 import { apiDownload, apiFetch } from '../api/client';
 import { KpiResponse, PersonItem } from '../types/api';
 import { StatusBadge } from '../components/StatusBadge';
 import { ProfileView } from '../components/ProfileView';
-import { Card, ErrorBox, Modal, Stat, Table, Th, btn, fmtHours, fmtRate, input } from '../components/ui';
+import { Card, ErrorBox, Modal, PageHeader, Skeleton, Stat, Table, Th, btn, fmtHours, fmtRate, input } from '../components/ui';
+import { BarList, Donut, STATUS_COLOR } from '../components/charts';
+import { ColumnFilterState, ColumnFilters, FilterColumn, filtersParam } from '../components/ColumnFilters';
 
 const STATUSES = ['Non-Compliant', 'At Risk', 'Compliant', 'Unresolved', 'Not Applicable'];
 
@@ -18,14 +20,40 @@ export const DashboardPage: React.FC = () => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [drill, setDrill] = useState<PersonItem | null>(null);
-  const [limit, setLimit] = useState(50);
+  const limit = 50; // lignes par page du tableau (le filtre de colonne porte sur toutes les lignes)
+  const [buMetric, setBuMetric] = useState<'obligation' | 'employee'>('obligation');
   const [error, setError] = useState('');
+  const [colFilters, setColFilters] = useState<ColumnFilterState>({});
+  const [filterCols, setFilterCols] = useState<FilterColumn[]>([]);
+  const [scopeCount, setScopeCount] = useState<number | undefined>();
+  const canFilter = session.role === 'Manager' || session.role === 'Training';
+  const fp = filtersParam(colFilters);
 
-  // Le filtre employé appartient à la session courante.
+  // Le filtre employé et les filtres de colonnes appartiennent à la session courante.
   useEffect(() => {
     setEmployeeFilter('');
+    setColFilters({});
     setDrill(null);
   }, [session.role]);
+
+  // Valeurs possibles de chaque colonne, limitées au périmètre du rôle (rapports directs pour un Manager).
+  useEffect(() => {
+    if (!canFilter) {
+      setFilterCols([]);
+      return;
+    }
+    let active = true;
+    apiFetch<{ people: number; columns: FilterColumn[] }>('/api/dashboard/filters', session, undefined, { bu: session.buFilter })
+      .then((r) => {
+        if (!active) return;
+        setFilterCols(r.columns);
+        setScopeCount(r.people);
+      })
+      .catch(() => active && setFilterCols([]));
+    return () => {
+      active = false;
+    };
+  }, [session.role, session.buFilter, session.isolated, session.refreshTick, canFilter]);
 
   useEffect(() => {
     let active = true;
@@ -35,8 +63,9 @@ export const DashboardPage: React.FC = () => {
         bu: session.buFilter,
         provider_type: providerType,
         employee_email: employeeFilter,
+        filters: fp,
       }),
-      apiFetch<{ items: PersonItem[] }>('/api/people', session, undefined, { bu: session.buFilter }),
+      apiFetch<{ items: PersonItem[] }>('/api/people', session, undefined, { bu: session.buFilter, filters: fp }),
     ])
       .then(([k, p]) => {
         if (!active) return;
@@ -47,14 +76,14 @@ export const DashboardPage: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [session.role, session.buFilter, session.isolated, session.refreshTick, providerType, employeeFilter]);
+  }, [session.role, session.buFilter, session.isolated, session.refreshTick, providerType, employeeFilter, fp]);
 
   const filteredPeople = useMemo(() => {
     const q = search.trim().toLowerCase();
     return people.filter(
       (p) =>
         (!statusFilter || p.status === statusFilter) &&
-        (!q || `${p.full_name} ${p.email} ${p.person_id}`.toLowerCase().includes(q))
+        (!q || `${p.full_name} ${p.email} ${p.person_id} ${p.team || ''} ${p.job_title || ''}`.toLowerCase().includes(q))
     );
   }, [people, search, statusFilter]);
 
@@ -72,7 +101,7 @@ export const DashboardPage: React.FC = () => {
   };
 
   const downloadCsv = () =>
-    apiDownload('/api/export/compliance.csv', session, 'compliance_export.csv').catch((e) =>
+    apiDownload('/api/export/compliance.csv', session, 'compliance_export.csv', { filters: fp }).catch((e) =>
       session.notify(e.message, 'error')
     );
 
@@ -83,81 +112,133 @@ export const DashboardPage: React.FC = () => {
     session.role === 'Employee'
       ? 'My compliance & activity'
       : session.role === 'Manager'
-      ? 'Team dashboard (direct reports)'
-      : 'Executive learning & compliance dashboard';
+      ? 'Team dashboard'
+      : 'Executive learning & compliance';
+  const pct = (n: number, d: number) => (d > 0 ? (100 * n) / d : null);
+
+  // Répartition part-du-tout: employés par statut (Manager/Training), ou ses propres obligations (Employee).
+  const statusSlices =
+    session.role === 'Employee'
+      ? people[0]
+        ? [
+            { label: 'Compliant', value: people[0].obligations_compliant },
+            { label: 'At Risk', value: people[0].obligations_at_risk },
+            { label: 'Non-Compliant', value: people[0].obligations_non_compliant },
+          ]
+        : []
+      : STATUSES.map((s) => ({ label: s, value: people.filter((p) => p.status === s).length }));
+
+  const buBars = (c?.by_bu || [])
+    .map((b) => {
+      const v = buMetric === 'employee' ? b.employee_compliance_rate : b.obligation_compliance_rate;
+      return {
+        label: b.bu || 'Unknown',
+        value: typeof v === 'number' ? v : null,
+        hint:
+          buMetric === 'employee'
+            ? `${b.compliant_employees}/${b.concerned_employees} employees • ${b.active_employees} active`
+            : `${b.obligations_compliant}/${b.obligations_total} obligations • ${b.active_employees} active`,
+      };
+    })
+    .sort((a, b) => (b.value ?? -1) - (a.value ?? -1));
+
+  const trainingBars = kpis
+    ? Object.entries(kpis.training_status_counts).map(([k, v]) => ({ label: k, value: v as number, color: STATUS_COLOR[k] }))
+    : [];
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h2 className="text-lg font-bold text-slate-900">{title}</h2>
-          {kpis && (
-            <p className="text-xs text-slate-500">
-              Reference date {kpis.reference_date} • activity interval {kpis.interval.start} → {kpis.interval.end} • active
-              headcount in scope: {kpis.active_headcount}
-            </p>
-          )}
-        </div>
+      <PageHeader
+        title={title}
+        subtitle={
+          kpis
+            ? `Reference date ${kpis.reference_date} • activity interval ${kpis.interval.start} → ${kpis.interval.end} • ${kpis.active_headcount} active employee(s) in scope${session.buFilter ? ` • BU ${session.buFilter}` : ''}${fp ? ' • column filters applied' : ''}`
+            : 'Loading…'
+        }
+        actions={
+          <>
+            <select value={providerType} onChange={(e) => setProviderType(e.target.value)} className={input} aria-label="Learning source">
+              <option value="">All sources</option>
+              <option value="internal">Internal (IFCAM)</option>
+              <option value="external">External (LinkedIn, Pluralsight, supplementary)</option>
+            </select>
+            {employeeFilter && (
+              <span className="inline-flex items-center gap-1 text-xs bg-brand-50 text-brand-900 border border-brand-200 rounded-xl px-2.5 py-2">
+                {employeeFilter}
+                <button onClick={() => setEmployeeFilter('')} aria-label="Clear employee filter">
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            )}
+            {session.buFilter && session.role === 'Training' && (
+              <span className="inline-flex items-center gap-1 text-xs bg-brand-50 text-brand-900 border border-brand-200 rounded-xl px-2.5 py-2">
+                BU {session.buFilter}
+                <button onClick={() => session.setBuFilter('')} aria-label="Clear BU filter">
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            )}
+            <button onClick={downloadCsv} className={btn.secondary}>
+              <Download className="w-3.5 h-3.5" /> Export CSV
+            </button>
+          </>
+        }
+      />
 
-        <div className="flex flex-wrap items-center gap-2">
-          <select value={providerType} onChange={(e) => setProviderType(e.target.value)} className={input}>
-            <option value="">All sources (internal + external)</option>
-            <option value="internal">Internal (IFCAM)</option>
-            <option value="external">External (LinkedIn, Pluralsight, supplementary)</option>
-          </select>
-          {employeeFilter && (
-            <span className="inline-flex items-center gap-1 text-xs bg-indigo-50 text-indigo-800 border border-indigo-200 rounded-lg px-2 py-1.5">
-              Employee: {employeeFilter}
-              <button onClick={() => setEmployeeFilter('')} aria-label="Clear employee filter">
-                <X className="w-3 h-3" />
-              </button>
-            </span>
-          )}
-          <button onClick={downloadCsv} className={btn.secondary}>
-            <Download className="w-3.5 h-3.5" /> Export compliance CSV
-          </button>
-        </div>
-      </div>
+      {canFilter && filterCols.length > 0 && (
+        <ColumnFilters columns={filterCols} value={colFilters} onChange={setColFilters} people={scopeCount} />
+      )}
 
-      {kpis && c && (
+      {!kpis || !c ? (
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <Skeleton className="h-32" />
+          <Skeleton className="h-32" />
+          <Skeleton className="h-32" />
+          <Skeleton className="h-64 sm:col-span-3" />
+        </div>
+      ) : (
         <>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <Stat
               label="Employee compliance rate"
               icon={<CheckCircle2 className="w-4 h-4 text-emerald-600" />}
               value={fmtRate(c.employee_compliance_rate)}
+              meter={pct(c.employee_numerator, c.employee_denominator)}
+              tone="good"
               hint={`${c.employee_numerator} / ${c.employee_denominator} concerned employees with no Non-Compliant obligation`}
             />
             <Stat
               label="Obligation compliance rate"
-              icon={<CheckCircle2 className="w-4 h-4 text-indigo-600" />}
+              icon={<ShieldCheck className="w-4 h-4 text-brand-700" />}
               value={fmtRate(c.obligation_compliance_rate)}
+              meter={pct(c.obligation_numerator, c.obligation_denominator)}
               hint={`${c.obligation_numerator} / ${c.obligation_denominator} obligations (At Risk counted as compliant)`}
             />
             <Stat
               label="Training compliance rate"
-              icon={<CheckCircle2 className="w-4 h-4 text-sky-600" />}
+              icon={<GraduationCap className="w-4 h-4 text-brand-700" />}
               value={fmtRate(c.training_compliance_rate)}
+              meter={pct(c.training_numerator, c.training_denominator)}
               hint={`${c.training_numerator} / ${c.training_denominator} training obligations`}
             />
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
             <Stat
-              label="Total observed training hours"
-              icon={<Clock className="w-4 h-4 text-indigo-600" />}
+              label="Observed training hours"
+              icon={<Clock className="w-4 h-4 text-brand-700" />}
               value={fmtHours(kpis.total_training_hours)}
-              hint={`Average per active employee: ${fmtHours(kpis.average_training_hours)} • ${kpis.missing_hours_records} record(s) with missing hours`}
+              hint={`Avg per active employee ${fmtHours(kpis.average_training_hours)} • ${kpis.missing_hours_records} record(s) with missing hours`}
             />
             <Stat
-              label="Individual participations"
-              icon={<Users className="w-4 h-4 text-sky-600" />}
+              label="Participations"
+              icon={<Users className="w-4 h-4 text-brand-700" />}
               value={kpis.individual_participations}
               hint={`${kpis.distinct_courses} distinct courses`}
             />
             <Stat
               label="Training requests"
-              icon={<AlertTriangle className="w-4 h-4 text-amber-500" />}
+              icon={<FileText className="w-4 h-4 text-amber-600" />}
               value={kpis.training_requests}
               hint={`${kpis.approved_requests} approved • ${kpis.implemented_trainings} implemented`}
             />
@@ -165,84 +246,89 @@ export const DashboardPage: React.FC = () => {
               label="Implementation rate"
               icon={<CheckCircle2 className="w-4 h-4 text-emerald-600" />}
               value={fmtRate(kpis.implementation_rate)}
+              meter={typeof kpis.implementation_rate === 'number' ? kpis.implementation_rate : null}
+              tone="good"
               hint={`${kpis.implemented_trainings} / ${kpis.approved_requests} approved requests with linked evidence`}
             />
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-            <Card title="Training status (activity records in interval)">
-              <div className="space-y-2">
-                {Object.entries(kpis.training_status_counts).map(([k, v]) => (
-                  <div key={k} className="flex items-center justify-between text-xs">
-                    <StatusBadge status={k} />
-                    <span className="font-semibold tabular-nums">{v}</span>
-                  </div>
-                ))}
-                {kpis.missing_date_records_excluded > 0 && (
-                  <p className="text-[11px] text-slate-500">
-                    {kpis.missing_date_records_excluded} undated record(s) excluded from interval totals.
-                  </p>
-                )}
-              </div>
+          <div className="grid grid-cols-1 xl:grid-cols-5 gap-4">
+            <Card
+              title={session.role === 'Employee' ? 'My obligations by status' : 'Employees by compliance status'}
+              icon={<PieChart className="w-4 h-4 text-brand-700" />}
+              className="xl:col-span-2"
+            >
+              <Donut
+                data={statusSlices}
+                centerLabel={session.role === 'Employee' ? 'obligations' : 'employees'}
+                selected={session.role === 'Employee' ? undefined : statusFilter}
+                onSelect={
+                  session.role === 'Employee'
+                    ? undefined
+                    : (s) => {
+                        setStatusFilter(statusFilter === s ? '' : s);
+                        document.getElementById('people-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                      }
+                }
+              />
+              {session.role !== 'Employee' && <p className="mt-3 text-[11px] text-slate-400">Click a status to filter the employee list.</p>}
             </Card>
 
-            {c.by_bu.length > 0 && (
-              <Card title="Compliance by business unit" className="lg:col-span-2">
-                <Table
-                  maxH="max-h-64"
-                  head={
-                    <>
-                      <Th>BU</Th>
-                      <Th right>Active</Th>
-                      <Th right>Employee rate</Th>
-                      <Th right>Obligation rate</Th>
-                    </>
-                  }
-                >
-                  {c.by_bu
-                    .slice()
-                    .sort((a, b) => a.bu.localeCompare(b.bu))
-                    .map((b) => (
-                      <tr
-                        key={b.bu}
-                        className={session.role === 'Training' ? 'hover:bg-indigo-50 cursor-pointer' : ''}
-                        onClick={() => session.role === 'Training' && session.setBuFilter(b.bu === session.buFilter ? '' : b.bu)}
-                        title={session.role === 'Training' ? 'Click to filter the dashboard on this BU' : undefined}
-                      >
-                        <td className="py-1.5 px-3 font-semibold">{b.bu || 'Unknown'}</td>
-                        <td className="py-1.5 px-3 text-right tabular-nums">{b.active_employees}</td>
-                        <td className="py-1.5 px-3 text-right tabular-nums">
-                          {fmtRate(b.employee_compliance_rate)}{' '}
-                          <span className="text-slate-400">
-                            ({b.compliant_employees}/{b.concerned_employees})
-                          </span>
-                        </td>
-                        <td className="py-1.5 px-3 text-right tabular-nums">
-                          {fmtRate(b.obligation_compliance_rate)}{' '}
-                          <span className="text-slate-400">
-                            ({b.obligations_compliant}/{b.obligations_total})
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
-                </Table>
-              </Card>
-            )}
+            <Card title="Activity records by training status" icon={<BarChart3 className="w-4 h-4 text-brand-700" />} className="xl:col-span-3">
+              <BarList data={trainingBars} />
+              {kpis.missing_date_records_excluded > 0 && (
+                <p className="mt-3 text-[11px] text-slate-500">
+                  {kpis.missing_date_records_excluded} undated record(s) excluded from interval totals.
+                </p>
+              )}
+            </Card>
           </div>
+
+          {c.by_bu.length > 1 && (
+            <Card
+              title="Compliance by business unit"
+              icon={<Building2 className="w-4 h-4 text-brand-700" />}
+              actions={
+                <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-0.5 text-xs" role="tablist">
+                  {(['obligation', 'employee'] as const).map((m) => (
+                    <button
+                      key={m}
+                      role="tab"
+                      aria-selected={buMetric === m}
+                      onClick={() => setBuMetric(m)}
+                      className={`px-3 py-1.5 rounded-lg transition ${buMetric === m ? 'bg-white shadow-sm font-semibold text-slate-900' : 'text-slate-500'}`}
+                    >
+                      {m === 'obligation' ? 'Obligation rate' : 'Employee rate'}
+                    </button>
+                  ))}
+                </div>
+              }
+            >
+              <BarList
+                data={buBars}
+                max={100}
+                format={(v) => `${v.toFixed(2)}%`}
+                selected={session.buFilter}
+                onSelect={session.role === 'Training' ? (bu) => session.setBuFilter(bu === session.buFilter ? '' : bu) : undefined}
+              />
+              {session.role === 'Training' && <p className="mt-3 text-[11px] text-slate-400">Click a business unit to filter the whole dashboard.</p>}
+            </Card>
+          )}
         </>
       )}
 
       <Card
+        id="people-card"
         title={`Authorized employees (${filteredPeople.length})`}
         actions={
           <>
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+            <div className="relative flex-1 sm:flex-none">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search name, email, ID"
-                className={`${input} pl-8 w-56`}
+                placeholder="Search name, email, team, title"
+                className={`${input} pl-8 w-full sm:w-56`}
               />
             </div>
             <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className={input}>
@@ -255,10 +341,13 @@ export const DashboardPage: React.FC = () => {
         }
       >
         <Table
+          pageSize={limit}
           head={
             <>
               <Th>Employee</Th>
               <Th>Primary BU</Th>
+              {canFilter && <Th>Team</Th>}
+              {canFilter && <Th>Job title</Th>}
               <Th>Compliance status</Th>
               <Th>Obligations (C / At risk / Non-C)</Th>
               <Th>Next deadline</Th>
@@ -266,15 +355,17 @@ export const DashboardPage: React.FC = () => {
             </>
           }
         >
-          {filteredPeople.slice(0, limit).map((p) => (
+          {filteredPeople.map((p) => (
             <tr key={p.person_id} className="hover:bg-slate-50">
               <td className="py-2 px-3">
                 <button onClick={() => setDrill(p)} className="text-left">
-                  <div className="font-medium text-indigo-700 hover:underline">{p.full_name}</div>
+                  <div className="font-medium text-brand-800 hover:underline">{p.full_name}</div>
                   <div className="text-[11px] text-slate-500">{p.email}</div>
                 </button>
               </td>
               <td className="py-2 px-3">{p.primary_bu || 'Unknown'}</td>
+              {canFilter && <td className="py-2 px-3">{p.team || <span className="text-slate-400">—</span>}</td>}
+              {canFilter && <td className="py-2 px-3">{p.job_title || <span className="text-slate-400">—</span>}</td>}
               <td className="py-2 px-3">
                 <StatusBadge status={p.status} />
               </td>
@@ -299,11 +390,6 @@ export const DashboardPage: React.FC = () => {
             </tr>
           ))}
         </Table>
-        {filteredPeople.length > limit && (
-          <button onClick={() => setLimit((n) => n + 100)} className={`${btn.secondary} mt-3`}>
-            Show more ({filteredPeople.length - limit} remaining)
-          </button>
-        )}
       </Card>
 
       {drill && (

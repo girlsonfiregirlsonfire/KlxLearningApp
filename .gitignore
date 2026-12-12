@@ -18,9 +18,14 @@ dist/
 backend/ai_eval/_tmp_outputs/
 *.log
 !backend/ai_eval/results/*.log
+!backend/ai_eval/results_v1/*.log
 .DS_Store
 .vscode/
 .idea/
 
 # État de travail sauvegardé par le backend (voir backend/persistence.py)
 state/
+
+# Imports hebdomadaires des fichiers employés (données personnelles, jamais dans Git)
+data/inbox/
+data/imports/

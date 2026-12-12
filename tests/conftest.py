@@ -23,7 +23,11 @@ _TMP = Path(tempfile.mkdtemp(prefix="klx-tests-"))
 os.environ["KLX_PROJECT_ROOT"] = str(ROOT)
 os.environ["KLX_OUTPUT_DIR"] = str(_TMP / "outputs")
 os.environ["KLX_STATE_DIR"] = str(_TMP / "state")
+os.environ["KLX_IMPORT_DIR"] = str(_TMP / "imports")
+os.environ["KLX_INBOX_DIR"] = str(_TMP / "inbox")
+os.environ["KLX_IMPORT_INTERVAL_HOURS"] = "0"  # pas de planificateur pendant les tests
 os.environ["KLX_ASSISTANT_MODEL"] = ""  # réponses IA déterministes: tests reproductibles, sans appel réseau
+os.environ["KLX_STT_MODEL"] = "none"  # pas de chargement du modèle Whisper pendant les tests
 os.environ.pop("KLX_REQUIRE_TOKEN", None)
 sys.path.insert(0, str(ROOT / "backend"))
 
@@ -128,6 +132,8 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     import json
 
     cases = json.loads((ROOT / "tests" / "acceptance_cases.json").read_text(encoding="utf-8"))
+    if not any(r["case"] in cases for r in _RESULTS):
+        return  # only non-acceptance tests ran: keep the last AT01-AT17 report
     out_dir = ROOT / "tests" / "report"
     out_dir.mkdir(parents=True, exist_ok=True)
     by_case: dict[str, list[dict[str, str]]] = {}

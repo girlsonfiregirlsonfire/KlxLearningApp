@@ -1,1 +1,50 @@
 @import "tailwindcss";
+
+/* Charte KLx (Crédit Agricole Group): bleu KLx du logo (#3BB4E5) et gris institutionnel (#6D6E71).
+   Le bleu de marque sert aux accents et aux graphiques; les textes et boutons utilisent les nuances
+   foncées (700+) pour garder un contraste AA sur fond blanc. */
+@theme {
+  --color-brand-50: #eef8fd;
+  --color-brand-100: #d7effa;
+  --color-brand-200: #afdff5;
+  --color-brand-300: #80cdef;
+  --color-brand-400: #55bfe9;
+  --color-brand-500: #3bb4e5;
+  --color-brand-600: #1d97cf;
+  --color-brand-700: #157aa9;
+  --color-brand-800: #135f83;
+  --color-brand-900: #124e6b;
+  --color-brand-950: #0b3247;
+  --color-klx-gray: #6d6e71;
+
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+
+  --animate-fade-in: fade-in 0.25s ease-out both;
+  --animate-slide-in: slide-in 0.25s ease-out both;
+  --animate-pop: pop 0.2s ease-out both;
+
+  @keyframes fade-in {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: none; }
+  }
+  @keyframes slide-in {
+    from { opacity: 0; transform: translateX(-12px); }
+    to { opacity: 1; transform: none; }
+  }
+  @keyframes pop {
+    from { opacity: 0; transform: scale(0.97); }
+    to { opacity: 1; transform: none; }
+  }
+}
+
+@layer base {
+  html { -webkit-tap-highlight-color: transparent; }
+  body { @apply bg-slate-50 text-slate-900 antialiased; }
+  :focus-visible { outline: 2px solid var(--color-brand-500); outline-offset: 2px; }
+  ::selection { background: var(--color-brand-100); }
+  * { scrollbar-width: thin; scrollbar-color: #cbd5e1 transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}

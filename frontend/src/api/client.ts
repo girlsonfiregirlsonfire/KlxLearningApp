@@ -112,6 +112,18 @@ export async function apiFetch<T = any>(
   return res.json() as Promise<T>;
 }
 
+/** Envoie un fichier brut (ex. message vocal) comme corps de la requête, avec son type MIME. */
+export async function apiUpload<T = any>(
+  path: string,
+  session: Pick<SessionState, 'role' | 'isolated'>,
+  blob: Blob,
+  params?: Params
+): Promise<T> {
+  const res = await authedFetch(path, session, { method: 'POST', body: blob, headers: { 'Content-Type': blob.type || 'application/octet-stream' } }, params);
+  if (!res.ok) throw new ApiError(res.status, await readError(res));
+  return res.json() as Promise<T>;
+}
+
 /** Télécharge un fichier protégé (CSV) en conservant l'authentification par jeton. */
 export async function apiDownload(
   path: string,

@@ -6,7 +6,7 @@ from typing import Any
 
 import pandas as pd
 
-from identity import EmployeeRecord, IdentityAndActivityEngine, NormalizedActivity, parse_float_value
+from identity import IdentityAndActivityEngine, NormalizedActivity, parse_float_value
 from ifcam_sync import clean_str
 from loader import parse_bool_flex, parse_date_flex
 

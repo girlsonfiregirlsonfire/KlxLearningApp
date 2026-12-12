@@ -286,7 +286,7 @@ export const MyLearningPage: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      <Card title="Open an employee learning profile" icon={<UserSearch className="w-4 h-4 text-indigo-600" />}>
+      <Card title="Open an employee learning profile" icon={<UserSearch className="w-4 h-4 text-brand-700" />}>
         <form
           className="flex flex-wrap items-center gap-2"
           onSubmit={(e) => {
@@ -331,7 +331,7 @@ export const MyLearningPage: React.FC = () => {
 
       <Card
         title={`Learning paths in scope (${paths.length})`}
-        icon={<BookOpen className="w-4 h-4 text-indigo-600" />}
+        icon={<BookOpen className="w-4 h-4 text-brand-700" />}
         actions={
           <div className="flex gap-1.5">
             {Object.entries(pathSummary).map(([k, v]) => (

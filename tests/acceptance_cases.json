@@ -95,7 +95,7 @@
   "given": "an import, a changed IFCAM field, a request decision, an assignment, a notification and an edited parameter.",
   "when": "an authorized user inspects their audit history and exports learning/compliance results.",
   "then": "retain actor, event time, source file/row, relevant errors and before/after details; trace a directory field to its previous value, HR and any movement, and a KPI to contributing numerator/denominator records; restrict exports to the user’s scope and avoid unnecessary personal data.",
-  "limitations": "The Change Report gives each directory field's previous and new value, and the audit trail gives actor, time and before/after. There is no single screen that traces a directory field to its HR row and movement, or a KPI to its contributing records."
+  "limitations": "Tracing a KPI to its contributing records is available through the per-BU and per-employee breakdowns and the compliance export, not through a dedicated record-level drill-down."
  },
  "AT15": {
   "title": "Roles and Access",

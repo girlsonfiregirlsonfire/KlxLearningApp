@@ -5,10 +5,11 @@ import tailwindcss from '@tailwindcss/vite';
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
-    port: 5173,
+    port: Number(process.env.KLX_UI_PORT) || 5173,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:8000',
+        // KLX_API_TARGET: autre backend (ex. serveur jetable des tests vidéo de bout en bout).
+        target: process.env.KLX_API_TARGET || 'http://127.0.0.1:8000',
         changeOrigin: true,
       },
     },

@@ -763,3 +763,19 @@ def test_at17_duplicate_completion_counts_once(api, record_property):
     assert again["mandatory_completed"] == 3 and again["progress_percent"] == 60.0
     record_property("evidence", f"{path['path_assignment_id']} {mod['module_id']}: evidence {mod['evidence_count']} → "
                                 f"{m2['evidence_count']}, progress stays 60%")
+
+
+@case("AT14", roles="Training, Manager")
+def test_at14_trace_directory_field_to_sources(api, record_property):
+    """A directory field is traced to its previous value, the HR source row (file and row number) and the
+    movement that changed it; only Training may trace."""
+    t = api.ok(api.get("/api/ifcam/trace", "Training", external_id="I9000278"))
+    code = next(c for c in t["changes"] if c["Field"] == "Code")
+    assert (code["Before"], code["After"]) == ("X000045", "K000045")
+    assert t["previous"] and t["current"]["Code"] == "K000045"
+    assert t["hr_rows"] and t["hr_rows"][0]["source_file"].startswith("KLx360_Employee") and t["hr_rows"][0]["source_row"] > 1
+    assert [(m["MovementID"], m["Scenario"], m["applied"]) for m in t["movements"]] == [("M002", "Internalization", True)]
+    assert api.get("/api/ifcam/trace", "Manager", external_id="I9000278").status_code == 403
+    assert api.get("/api/ifcam/trace", "Training", external_id="NOPE").status_code == 404
+    record_property("evidence", f"I9000278 Code X000045 → K000045: HR row {t['hr_rows'][0]['source_row']} of "
+                                f"{t['hr_rows'][0]['source_file']}, movement M002 Internalization (applied)")

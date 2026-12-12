@@ -18,7 +18,7 @@ export const LearningPathCard: React.FC<{ lp: LearningPathProgress; showEmployee
         <StatusBadge status={lp.status} />
       </div>
       <div className="w-full bg-slate-200 rounded-full h-2" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
-        <div className="bg-indigo-600 h-2 rounded-full" style={{ width: `${pct}%` }} />
+        <div className="bg-brand-700 h-2 rounded-full" style={{ width: `${pct}%` }} />
       </div>
       <div className="flex justify-between text-[11px] text-slate-600">
         <span>
@@ -56,7 +56,6 @@ export const ProfileView: React.FC<{ targetEmail?: string }> = ({ targetEmail })
   const session = useSession();
   const [profile, setProfile] = useState<PersonProfile | null>(null);
   const [error, setError] = useState('');
-  const [historyLimit, setHistoryLimit] = useState(15);
 
   useEffect(() => {
     let active = true;
@@ -290,7 +289,7 @@ export const ProfileView: React.FC<{ targetEmail?: string }> = ({ targetEmail })
       </div>
 
       {profile.learning_paths.length > 0 && (
-        <Card title="Learning paths (AT17)" icon={<BookOpen className="w-4 h-4 text-indigo-600" />}>
+        <Card title="Learning paths (AT17)" icon={<BookOpen className="w-4 h-4 text-brand-700" />}>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {profile.learning_paths.map((lp) => (
               <LearningPathCard key={lp.path_assignment_id} lp={lp} />
@@ -305,6 +304,7 @@ export const ProfileView: React.FC<{ targetEmail?: string }> = ({ targetEmail })
         ) : (
           <>
             <Table
+              pageSize={15}
               head={
                 <>
                   <Th>Activity date</Th>
@@ -317,7 +317,7 @@ export const ProfileView: React.FC<{ targetEmail?: string }> = ({ targetEmail })
                 </>
               }
             >
-              {profile.history.slice(0, historyLimit).map((h, i) => (
+              {profile.history.map((h, i) => (
                 <tr key={`${h.source}-${i}`}>
                   <td className="py-1.5 px-3">{h.activity_date || '—'}</td>
                   <td className="py-1.5 px-3">{h.provider}</td>
@@ -332,11 +332,6 @@ export const ProfileView: React.FC<{ targetEmail?: string }> = ({ targetEmail })
                 </tr>
               ))}
             </Table>
-            {profile.history.length > historyLimit && (
-              <button onClick={() => setHistoryLimit((n) => n + 30)} className={`${btn.secondary} mt-2`}>
-                Show more
-              </button>
-            )}
           </>
         )}
       </Card>
