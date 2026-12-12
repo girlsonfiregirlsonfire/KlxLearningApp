@@ -72,6 +72,8 @@ class WorkflowEngine:
         self.notifications: list[NotificationItem] = []
         self._seen_notif_keys: set[str] = set()
         self.audit_log: list[AuditEvent] = []
+        # Dernier état de conformité connu par obligation (AT06: notifier une transition, une seule fois).
+        self.obligation_states: dict[str, str] = {}
 
     def record_audit(
         self,
@@ -657,6 +659,37 @@ class WorkflowEngine:
         entry["Active"] = False
         self.record_audit(actor_email, actor_role, "DEACTIVATE_CATALOGUE", "Course", course_id, entry)
         return entry
+
+    # --- AT06: Notifications de transition risque / retard ---
+    def track_compliance_transitions(self, summaries: dict[str, Any], id_engine: IdentityAndActivityEngine) -> int:
+        """Compare chaque obligation à son dernier état connu et notifie l'employé et son manager direct
+        quand elle passe à At Risk ou Non-Compliant. Le premier calcul ne fait qu'enregistrer les états
+        (pas de notification rétrospective); une transition déjà notifiée ne l'est pas deux fois."""
+        before = len(self.notifications)
+        for s in summaries.values():
+            emp = id_engine.employees.get(s.person_id)
+            mgr_email = ""
+            if emp and emp.manager_email:
+                mgr_pid = id_engine.resolve_email(emp.manager_email)
+                if mgr_pid and s.person_id in id_engine.direct_reports.get(mgr_pid, []):
+                    mgr_email = emp.manager_email
+            for ob in s.obligations:
+                prev = self.obligation_states.get(ob.obligation_id)
+                cur = ob.compliance_status
+                self.obligation_states[ob.obligation_id] = cur
+                if prev is None or prev == cur or cur not in ("At Risk", "Non-Compliant"):
+                    continue
+                due = ob.target_date.isoformat() if ob.target_date else "no date"
+                label = "is at risk" if cur == "At Risk" else "is overdue"
+                category = "status_at_risk" if cur == "At Risk" else "status_overdue"
+                key = f"TRANSITION|{ob.obligation_id}|{cur}|{due}"
+                self.push_notification(s.email, "Employee", category, f"Mandatory {ob.kind} {label}",
+                                       f"'{ob.title}' {label} (target date {due}).", ob.obligation_id, f"{key}|E")
+                if mgr_email:
+                    self.push_notification(mgr_email, "Manager", category, f"Direct report {ob.kind} {label}",
+                                           f"{s.full_name}: '{ob.title}' {label} (target date {due}).",
+                                           ob.obligation_id, f"{key}|M")
+        return len(self.notifications) - before
 
     # --- AT07: Rappel Manager ---
     def send_manager_reminder(
