@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { CheckCircle2, X, XCircle } from 'lucide-react';
 import { Rate } from '../types/api';
 import { useSession } from '../context/SessionContext';
+import { ExcelTable } from './ExcelTable';
 
 /** Section 3.4: taux affichés à 2 décimales, "N/A" pour un dénominateur nul (jamais 0%). */
 export const fmtRate = (v: Rate | null | undefined): string =>
@@ -97,23 +98,22 @@ export const ErrorBox: React.FC<{ message: string }> = ({ message }) => (
   </div>
 );
 
-export const Th: React.FC<{ children?: React.ReactNode; right?: boolean }> = ({ children, right }) => (
-  <th className={`py-2.5 px-3 font-medium whitespace-nowrap ${right ? 'text-right' : ''}`}>{children}</th>
+export const Th: React.FC<{ children?: React.ReactNode; right?: boolean; menu?: React.ReactNode }> = ({ children, right, menu }) => (
+  <th className={`py-2.5 px-3 font-medium whitespace-nowrap ${right ? 'text-right' : ''}`}>
+    {menu ? (
+      <span className={`inline-flex items-center gap-1.5 ${right ? 'flex-row-reverse' : ''}`}>
+        {children}
+        {menu}
+      </span>
+    ) : (
+      children
+    )}
+  </th>
 );
 
-export const Table: React.FC<{ head: React.ReactNode; children: React.ReactNode; maxH?: string }> = ({
-  head,
-  children,
-  maxH,
-}) => (
-  <div className={`-mx-4 sm:mx-0 overflow-auto ${maxH || ''}`}>
-    <table className="w-full min-w-[560px] text-left text-xs border-collapse">
-      <thead className="sticky top-0 z-[1] bg-slate-50/95 backdrop-blur border-b border-slate-200 text-slate-500">
-        <tr>{head}</tr>
-      </thead>
-      <tbody className="divide-y divide-slate-100">{children}</tbody>
-    </table>
-  </div>
+/** Tableau commun: filtre et tri « façon Excel » sur chaque colonne (voir ExcelTable). */
+export const Table: React.FC<{ head: React.ReactNode; children: React.ReactNode; maxH?: string; pageSize?: number; filters?: boolean }> = (props) => (
+  <ExcelTable {...props} />
 );
 
 export const Modal: React.FC<{ title: React.ReactNode; onClose: () => void; children: React.ReactNode }> = ({

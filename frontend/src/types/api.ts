@@ -259,6 +259,8 @@ export interface AiAnswer {
   llm_used: boolean;
   model?: string | null;
   grounded_data: Record<string, any>;
+  language?: string;
+  fallback_reason?: string;
 }
 
 export interface CatalogueSuggestion {
@@ -268,4 +270,172 @@ export interface CatalogueSuggestion {
   llm_used: boolean;
   grounded_source: string;
   suggestions: (Partial<CatalogueItem> & Record<string, any>)[];
+}
+
+// --- Insights: mobilité, audit, météo, organigramme -------------------------------------------
+
+export type Gender = 'Female' | 'Male' | '';
+
+export interface MobilityCourse {
+  pifor_code: string;
+  course_id: string;
+  title: string;
+  duration_hours: number | null;
+  is_new_requirement: boolean;
+  status: 'missing' | 'assigned' | 'completed';
+  completed_on: string;
+  suggested_target_date: string;
+  active_in_catalogue: boolean;
+}
+
+export type MobilityProfile = Record<'Employee Type' | 'Business Unit' | 'Role' | 'Team' | 'Job Title' | 'Manager' | 'Manager Email', string>;
+
+export interface MobilityCase {
+  movement_id: string;
+  scenario: string;
+  effective_date: string;
+  upcoming: boolean;
+  person_id: string;
+  full_name: string;
+  email: string;
+  gender: Gender;
+  before: MobilityProfile | null;
+  after: MobilityProfile;
+  new_manager_email: string;
+  new_manager_name: string;
+  new_requirements: string[];
+  no_longer_required: string[];
+  courses: MobilityCourse[];
+  readiness_percent: number | null;
+  missing_count: number;
+  missing_hours: number;
+  new_missing_count: number;
+}
+
+export interface MobilityResponse {
+  reference_date: string;
+  count: number;
+  upcoming: number;
+  missing_trainings: number;
+  items: MobilityCase[];
+}
+
+export type Severity = 'critical' | 'major' | 'minor';
+export type Verdict = 'ready' | 'weak' | 'gap';
+
+export interface AuditFinding {
+  severity: Severity;
+  issue: string;
+  person: string;
+  email: string;
+  obligation: string;
+}
+
+export interface AuditObligationRow {
+  kind: string;
+  id: string;
+  title: string;
+  source: string;
+  target_date: string;
+  training_status: string;
+  compliance_status: string;
+  verdict: Verdict;
+  evidence: string;
+  issue: string;
+}
+
+export interface AuditPerson {
+  person_id: string;
+  full_name: string;
+  email: string;
+  gender: Gender;
+  team: string;
+  bu: string;
+  status: string;
+  verdict: Verdict;
+  obligations: AuditObligationRow[];
+}
+
+export interface AuditSimResult {
+  seed: number;
+  reference_date: string;
+  population: number;
+  sample_size: number;
+  obligations_checked: number;
+  tally: Record<Verdict, number>;
+  score: number | null;
+  grade: string;
+  verdict: string;
+  findings_by_severity: Record<Severity, number>;
+  findings: AuditFinding[];
+  people: AuditPerson[];
+}
+
+export type Weather = 'sunny' | 'partly' | 'rain' | 'storm' | 'none';
+
+export interface ForecastWeek {
+  week: number;
+  start: string;
+  end: string;
+  deadlines: number;
+  people_due: number;
+  projected_rate: number | null;
+  weather: Weather;
+}
+
+export interface ForecastGroup {
+  group: string;
+  people: number;
+  obligations: number;
+  current_rate: number | null;
+  current_weather: Weather;
+  on_time_rate: number;
+  on_time_observed: number;
+  avg_days_late: number | null;
+  forecast: ForecastWeek[];
+  final_rate: number | null;
+  final_weather: Weather;
+  trend: number | null;
+  storm_week: number | null;
+  headline: string;
+}
+
+export interface ForecastResponse {
+  reference_date: string;
+  group_by: 'team' | 'bu' | 'person';
+  weeks: number;
+  organization_on_time_rate: number;
+  overall: ForecastGroup | null;
+  groups: ForecastGroup[];
+  method: string;
+}
+
+export interface OrgNode {
+  person_id: string;
+  full_name: string;
+  email: string;
+  job_title: string;
+  team: string;
+  bu: string;
+  gender: Gender;
+  is_active: boolean;
+  reports_count: number;
+  status: string | null;
+}
+
+export interface OrgChartResponse {
+  chain: OrgNode[];
+  focus: OrgNode;
+  peers_count: number;
+  reports_total: number;
+  reports: OrgNode[];
+  me: boolean;
+}
+
+export interface OrgSearchItem {
+  full_name: string;
+  email: string;
+  job_title: string;
+  team: string;
+  gender: Gender;
 }

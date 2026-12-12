@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
@@ -24,6 +25,8 @@ from ai_assistant import RoleAwareAiAssistant
 from compliance import BusinessRulesConfig, ComplianceAndKpiEngine
 import data_quality as dq
 import hr_import
+import insights
+import speech
 from identity import IdentityAndActivityEngine
 from ifcam_sync import IfcamSyncEngine, clean_str, write_ifcam_outputs
 from persistence import StateStore
@@ -529,6 +532,7 @@ async def lifespan(_app: FastAPI):
     hours = float(os.environ.get("KLX_IMPORT_INTERVAL_HOURS", "24") or 0)
     if hours > 0:
         threading.Thread(target=_import_scheduler, args=(stop, hours), daemon=True, name="hr-import").start()
+    threading.Thread(target=speech.warm_up, daemon=True, name="stt-warmup").start()
     yield
     stop.set()
 
@@ -688,6 +692,7 @@ def health() -> dict[str, Any]:
         "persisted_state": runtime.store.exists(),
         "active_employees": sum(1 for e in st.identity.employees.values() if e.is_active),
         "activities_count": len(st.identity.activities),
+        "speech": speech.status(),
     }
 
 
@@ -1550,6 +1555,11 @@ def ai_ask(
     session: Session = Depends(current_session),
     isolated: bool = Query(False),
 ) -> dict[str, Any]:
+    return _answer(session, payload.question, payload.bu_filter, isolated)
+
+
+def _answer(session: Session, question: str, bu_filter: str | None, isolated: bool,
+            spoken_language: str | None = None) -> dict[str, Any]:
     r, em = session.role, session.email
     st = runtime._require_state(isolated=isolated)
     raw = runtime._raw_cache or runtime._load_all_sources()
@@ -1565,15 +1575,49 @@ def ai_ask(
     res = assistant.answer_question(
         session_role=r,
         session_email=em,
-        question=payload.question,
+        question=question,
         summaries=summaries,
         ifcam_changes=st.ifcam_change_report,
         ifcam_diagnostics=st.ifcam_diagnostics,
-        bu_filter=payload.bu_filter,
+        bu_filter=bu_filter,
+        spoken_language=spoken_language,
     )
     if not res["allowed"]:
         raise HTTPException(status_code=403, detail=res["answer"])
     return res
+
+
+MAX_VOICE_BYTES = 10 * 1024 * 1024
+
+
+@app.post("/api/ai/voice")
+async def ai_voice(
+    request: Request,
+    session: Session = Depends(current_session),
+    bu_filter: str | None = Query(None),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    """Message vocal: le corps de la requête est l'audio brut (webm/ogg/opus…), transcrit sur le serveur
+    (Whisper, langue détectée automatiquement), puis traité exactement comme une question écrite."""
+    if session.role == "Finance":
+        raise HTTPException(status_code=403, detail="Access denied: Finance role is restricted to applicable paid approval workflows.")
+    if not speech.enabled():
+        raise HTTPException(status_code=503, detail="Voice messages are turned off on this server (KLX_STT_MODEL=none)")
+    data = await request.body()
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty voice message")
+    if len(data) > MAX_VOICE_BYTES:
+        raise HTTPException(status_code=413, detail="Voice message too large (10 MB maximum)")
+    try:
+        stt = await run_in_threadpool(speech.transcribe, data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Speech recognition unavailable: {exc}") from exc
+    if not stt["text"]:
+        raise HTTPException(status_code=422, detail="No speech was recognised in the voice message")
+    res = await run_in_threadpool(_answer, session, stt["text"], bu_filter, isolated, stt["language"])
+    return {**res, "transcript": stt["text"], "speech": stt}
 
 
 @app.get("/api/notifications")
@@ -1880,3 +1924,214 @@ def ai_suggest_catalogue(
     if not res["allowed"]:
         raise HTTPException(status_code=403, detail=res["explanation"])
     return res
+
+
+# ==================================================================================================
+# Insights: parcours de mobilité, simulateur d'audit, météo de conformité, organigramme
+# ==================================================================================================
+
+
+def _mobility_scope(st: ApplicationState, session: Session, cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Training: tout; Manager: personnes qui arrivent chez lui ou ses rapports directs; Employee: soi."""
+    if session.role == "Training":
+        return cases
+    actor_pid = st.identity.resolve_email(session.email) or ""
+    if session.role == "Manager":
+        reports = set(st.identity.direct_reports.get(actor_pid, []))
+        return [c for c in cases if c["new_manager_person_id"] == actor_pid or c["person_id"] in reports]
+    if session.role == "Employee":
+        return [c for c in cases if c["person_id"] == actor_pid]
+    return []
+
+
+def _mobility_cases(st: ApplicationState, session: Session) -> list[dict[str, Any]]:
+    if session.role == "Finance":
+        raise HTTPException(status_code=403, detail="Finance role cannot view employee learning profiles")
+    raw = runtime._raw_cache or runtime._load_all_sources()
+    cases = insights.mobility_cases(
+        st.identity, raw["df_mov_all"], raw["df_pifor_list"], raw["df_pifor_map"],
+        st.workflows.catalogue, st.workflows.assignments, st.config.reference_date,
+        st.config.default_initial_deadline_days,
+    )
+    return _mobility_scope(st, session, cases)
+
+
+@app.get("/api/mobility")
+def list_mobility(session: Session = Depends(current_session), isolated: bool = Query(False)) -> dict[str, Any]:
+    """Parcours de mobilité: pour chaque mouvement RH, les formations exigées par le nouveau profil (règles PIFOR)."""
+    st = runtime._require_state(isolated=isolated)
+    cases = _mobility_cases(st, session)
+    return {
+        "reference_date": st.config.reference_date.isoformat(),
+        "count": len(cases),
+        "upcoming": sum(1 for c in cases if c["upcoming"]),
+        "missing_trainings": sum(c["missing_count"] for c in cases),
+        "items": cases,
+    }
+
+
+class ArrivalKitPayload(BaseModel):
+    movement_id: str
+    course_ids: list[str] | None = None  # par défaut: toutes les formations encore manquantes
+
+
+@app.post("/api/mobility/arrival-kit")
+def send_arrival_kit(
+    payload: ArrivalKitPayload,
+    session: Session = Depends(current_session),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    """Crée les assignations obligatoires manquantes du nouveau profil et prévient le nouveau manager."""
+    require_role(session, "Training", "Manager")
+    st = runtime._require_state(isolated=isolated)
+    case = next((c for c in _mobility_cases(st, session) if c["movement_id"] == payload.movement_id), None)
+    if case is None:
+        raise HTTPException(status_code=404, detail="Movement not found in your scope")
+    wanted = set(payload.course_ids or [])
+    todo = [c for c in case["courses"] if c["status"] == "missing" and c["active_in_catalogue"]
+            and (not wanted or c["course_id"] in wanted)]
+    created: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    for c in todo:
+        try:
+            created.append(st.workflows.create_assignment(
+                actor_email=session.email,
+                actor_role=session.role,
+                employee_email=case["email"],
+                course_id=c["course_id"],
+                assign_type="Mandatory",
+                assigned_date=st.config.reference_date,
+                target_date=date.fromisoformat(c["suggested_target_date"]),
+                id_engine=st.identity,
+            ))
+        except (PermissionError, ValueError) as exc:
+            errors.append({"course_id": c["course_id"], "error": str(exc)})
+    if created:
+        st.workflows.record_audit(session.email, session.role, "ARRIVAL_KIT", "Movement", case["movement_id"], {
+            "employee": case["email"], "scenario": case["scenario"],
+            "courses": [a["CourseID"] for a in created],
+        })
+        if case["new_manager_email"] and case["new_manager_email"] != session.email:
+            st.workflows.push_notification(
+                recipient_email=case["new_manager_email"],
+                recipient_role="Manager",
+                category="arrival_kit",
+                title=f"Arrival kit ready for {case['full_name']}",
+                message=f"{len(created)} mandatory training(s) assigned for the new role ({case['scenario']}).",
+                entity_id=case["movement_id"],
+                dedup_key=f"KIT|{case['movement_id']}|{len(st.workflows.assignments)}",
+            )
+    return {"movement_id": case["movement_id"], "created_count": len(created), "created": created, "errors": errors}
+
+
+class AuditSimPayload(BaseModel):
+    sample_size: int = 25
+    seed: int | None = None
+
+
+def _audit_scope(st: ApplicationState, session: Session, summaries: dict[str, Any]) -> set[str]:
+    require_role(session, "Training", "Manager")
+    return _scope_pids(st, session, summaries)
+
+
+@app.post("/api/audit-sim")
+def run_audit_simulation(
+    payload: AuditSimPayload,
+    session: Session = Depends(current_session),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    """« Le régulateur arrive demain »: échantillon aléatoire reproductible et contrôle des preuves."""
+    st = runtime._require_state(isolated=isolated)
+    _, summaries = _compute_summaries(st)
+    scope = _audit_scope(st, session, summaries)
+    size = max(1, min(int(payload.sample_size), 200))
+    seed = payload.seed if payload.seed is not None else secrets.randbelow(1_000_000)
+    res = insights.audit_simulation(summaries, scope, st.workflows.certifications, st.identity,
+                                    st.config.reference_date, size, seed)
+    st.workflows.record_audit(session.email, session.role, "AUDIT_SIMULATION", "AuditSimulation", f"SIM-{seed}", {
+        "sample_size": res["sample_size"], "score": res["score"], "grade": res["grade"],
+        "findings": res["findings_by_severity"],
+    })
+    return res
+
+
+@app.get("/api/audit-sim/pack.csv")
+def audit_pack_csv(
+    seed: int = Query(...),
+    sample_size: int = Query(25, ge=1, le=200),
+    session: Session = Depends(current_session),
+    isolated: bool = Query(False),
+) -> StreamingResponse:
+    """Dossier de preuves du même tirage (même graine): une ligne par obligation contrôlée."""
+    st = runtime._require_state(isolated=isolated)
+    _, summaries = _compute_summaries(st)
+    scope = _audit_scope(st, session, summaries)
+    res = insights.audit_simulation(summaries, scope, st.workflows.certifications, st.identity,
+                                    st.config.reference_date, sample_size, seed)
+    buf = io.StringIO()
+    cols = ["full_name", "email", "team", "bu", "kind", "id", "title", "source", "target_date",
+            "training_status", "compliance_status", "verdict", "evidence", "issue"]
+    w = csv.DictWriter(buf, fieldnames=cols)
+    w.writeheader()
+    for p in res["people"]:
+        for o in p["obligations"]:
+            w.writerow({**{k: p[k] for k in ("full_name", "email", "team", "bu")}, **{k: o[k] for k in cols[4:]}})
+    return StreamingResponse(
+        iter(["\ufeff" + buf.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename=audit_pack_seed{seed}.csv"},
+    )
+
+
+@app.get("/api/forecast")
+def compliance_forecast(
+    session: Session = Depends(current_session),
+    group_by: str | None = Query(None),
+    weeks: int = Query(6, ge=1, le=12),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    """Météo de conformité: projection du taux de conformité semaine par semaine."""
+    if session.role == "Finance":
+        raise HTTPException(status_code=403, detail="Finance role cannot view learning compliance")
+    st = runtime._require_state(isolated=isolated)
+    _, summaries = _compute_summaries(st)
+    scope = _scope_pids(st, session, summaries)
+    default = {"Training": "team", "Manager": "person", "Employee": "person"}[session.role]
+    gb = group_by or default
+    if gb not in {"team", "bu", "person"}:
+        raise HTTPException(status_code=400, detail="group_by must be team, bu or person")
+    if gb == "person" and session.role == "Training":
+        raise HTTPException(status_code=400, detail="Training forecast is grouped by team or bu")
+    return insights.compliance_forecast(summaries, scope, st.identity, st.config.reference_date, gb, weeks)
+
+
+@app.get("/api/org-chart")
+def get_org_chart(
+    session: Session = Depends(current_session),
+    email: str | None = Query(None),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    """Organigramme type Teams. Noms, postes et équipes sont visibles par tous (annuaire);
+    le statut de conformité seulement pour les personnes du périmètre RBAC de la session."""
+    st = runtime._require_state(isolated=isolated)
+    _, summaries = _compute_summaries(st)
+    actor_pid = st.identity.resolve_email(session.email)
+    pid = st.identity.resolve_email(email) if email else actor_pid
+    if not pid or pid not in st.identity.employees:
+        raise HTTPException(status_code=404, detail="Person not found")
+    status_pids = _scope_pids(st, session, summaries) if session.role != "Finance" else set()
+    if session.role in {"Employee", "Manager"} and actor_pid:
+        status_pids = status_pids | {actor_pid}
+    res = insights.org_chart(st.identity, pid, summaries, status_pids)
+    res["me"] = actor_pid == pid
+    return res
+
+
+@app.get("/api/org-chart/search")
+def search_org_chart(
+    q: str = Query(..., max_length=100),
+    session: Session = Depends(current_session),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    st = runtime._require_state(isolated=isolated)
+    return {"items": insights.org_search(st.identity, q)}

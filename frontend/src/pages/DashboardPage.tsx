@@ -20,7 +20,7 @@ export const DashboardPage: React.FC = () => {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [drill, setDrill] = useState<PersonItem | null>(null);
-  const [limit, setLimit] = useState(50);
+  const limit = 50; // lignes par page du tableau (le filtre de colonne porte sur toutes les lignes)
   const [buMetric, setBuMetric] = useState<'obligation' | 'employee'>('obligation');
   const [error, setError] = useState('');
   const [colFilters, setColFilters] = useState<ColumnFilterState>({});
@@ -341,6 +341,7 @@ export const DashboardPage: React.FC = () => {
         }
       >
         <Table
+          pageSize={limit}
           head={
             <>
               <Th>Employee</Th>
@@ -354,7 +355,7 @@ export const DashboardPage: React.FC = () => {
             </>
           }
         >
-          {filteredPeople.slice(0, limit).map((p) => (
+          {filteredPeople.map((p) => (
             <tr key={p.person_id} className="hover:bg-slate-50">
               <td className="py-2 px-3">
                 <button onClick={() => setDrill(p)} className="text-left">
@@ -389,11 +390,6 @@ export const DashboardPage: React.FC = () => {
             </tr>
           ))}
         </Table>
-        {filteredPeople.length > limit && (
-          <button onClick={() => setLimit((n) => n + 100)} className={`${btn.secondary} mt-3`}>
-            Show more ({filteredPeople.length - limit} remaining)
-          </button>
-        )}
       </Card>
 
       {drill && (

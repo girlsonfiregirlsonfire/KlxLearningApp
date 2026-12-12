@@ -107,6 +107,30 @@ These three files change every week. The app takes each new version, checks it a
 
 **Where files are kept**: `data/imports/` holds every applied version with its SHA-256 and a change report, plus `registry.json` (change it with `KLX_IMPORT_DIR`). These folders hold personal data and are in `.gitignore`.
 
+## Insights: weather, mobility, audit simulator, org chart
+
+All four use the same compliance calculation as the dashboards (same rules, same reference date). Code: `backend/insights.py`.
+
+| Page | Roles | What it does |
+|------|-------|--------------|
+| **Compliance weather** | Employee, Manager, Training | Forecasts the obligation compliance rate week by week (4 to 12 weeks). Each unfinished training due in a week counts as missed with probability 1 − the group's on-time rate. That rate is observed on trainings already completed and pulled toward the scope average for small groups. ☀️ ≥ 90 %, ⛅ ≥ 80 %, 🌧 ≥ 65 %, ⛈ below. |
+| **Mobility paths** | Employee (own), Manager (people moving to them or their reports), Training | For each row of the movements file (except departures), applies the PIFOR rules to the profile before and after the move. Lists the trainings of the new profile, marks the new ones, and shows what is done, assigned or still to do. **Send arrival kit** creates the missing mandatory assignments (deadline = start date + PIFOR deadline) and notifies the new manager. |
+| **Audit simulator** | Manager (direct reports), Training | Draws a random sample. The same draw number always gives the same sample. It checks the evidence of each obligation: dated provider record, deadline met, certificate reference. Gives a score and an A–D grade, lists findings by severity and exports the audit pack as CSV. Each run is written to the audit trail. |
+| **Org chart** | All roles | Manager chain, the person, and their direct reports, with avatars by gender from the HR file's `Gender` column. Names, titles and teams are visible to everyone; the compliance status only inside the session's RBAC scope. |
+
+## Multilingual and voice assistant
+
+- The assistant answers in the language of the question: **Tunisian Arabic (Derja)**, in Arabic letters or in Arabizi (`3`, `7`, `9`), Modern Standard Arabic, French, English, Brazilian or European Portuguese. A light detector (`backend/lang_detect.py`) gives the model a hint and returns `language` to the UI (right-to-left display, voice).
+- The model writes its final reply between `<answer>` tags; only that part is shown and checked by the anti-hallucination number guard. Digits inside Arabizi words (`a7wel`, `3lech`) are not counted as figures.
+- **Voice messages** work in every browser, Firefox included. The browser records the audio and the server transcribes it locally with Whisper (`faster-whisper`, model `small`, CPU, about 2–4 s for a short message). The language is detected automatically, among Arabic (Tunisian included), French, English and Portuguese: there is no language to choose. The audio never leaves the server. When the question was spoken, the answer is read aloud; every answer has a speaker button. `KLX_STT_MODEL` sets the model (`tiny`, `base`, `small`, `medium`) or turns voice off (`none`). The model (about 460 MB) is downloaded on first start, then loaded in the background at each start.
+- AI benchmark with this prompt (75 cases, Claude Haiku 5.5): 98.7 % pass, 0 % hallucination, 100 % security, p50 1.1 s.
+
+## Column filters in every table
+
+Every table has an Excel-style menu in each column header: sort ascending or descending, search, (Select all), one box per value with its row count, (Blanks), and "only" to keep a single value. As in Excel, each list shows only the values still visible with the other columns' filters. A line above the table shows how many rows are left and clears everything. Code: `frontend/src/components/ExcelTable.tsx`, used by the shared `Table` component.
+
+On the dashboard, the "Filter by" bar above the KPIs still filters the whole dashboard on the server (KPIs, charts and table). The column menus filter and sort the table rows only.
+
 ## Tests (AT01–AT17)
 
 ```bash

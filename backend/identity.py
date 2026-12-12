@@ -47,6 +47,15 @@ def parse_hours_value(val: Any) -> float | None:
         return None
 
 
+def _norm_gender(val: Any) -> str:
+    g = clean_str(val).lower()
+    if g in {"f", "female", "femme", "feminino", "woman", "w"}:
+        return "Female"
+    if g in {"m", "male", "homme", "masculino", "man", "h"}:
+        return "Male"
+    return ""
+
+
 def parse_float_value(val: Any) -> float | None:
     s = clean_str(val).replace("%", "").strip()
     if not s:
@@ -84,6 +93,7 @@ class EmployeeRecord:
     is_active: bool
     bu_supported: bool
     pifor_codes: list[str] = field(default_factory=list)
+    gender: str = ""  # "Female" | "Male" | "" (colonne Gender du fichier RH; sert aux avatars de l'organigramme)
 
 
 @dataclass
@@ -313,6 +323,7 @@ class IdentityAndActivityEngine:
                 is_active=active,
                 bu_supported=bu_supported,
                 pifor_codes=pifor_list,
+                gender=_norm_gender(d.get("Gender")),
             )
             self.employees[pid] = emp
 

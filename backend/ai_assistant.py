@@ -19,12 +19,14 @@ from assistant_context import (
     build_employee_context,
     build_manager_context,
     build_training_context,
+    extract_answer,
     render_user_prompt,
     unsupported_numbers,
 )
 from compliance import ComplianceAndKpiEngine, EmployeeComplianceSummary
 from identity import IdentityAndActivityEngine
 from ifcam_sync import clean_str
+from lang_detect import LANG_NAMES, detect_language, uses_latin_script
 from llm_providers import make_provider
 from workflows import WorkflowEngine
 
@@ -211,6 +213,7 @@ class RoleAwareAiAssistant:
         ifcam_changes: list[dict[str, str]],
         bu_filter: str | None = None,
         ifcam_diagnostics: list[dict[str, Any]] | None = None,
+        spoken_language: str | None = None,
     ) -> dict[str, Any]:
         q_clean = clean_str(question)
         if session_role == "Finance":
@@ -236,22 +239,30 @@ class RoleAwareAiAssistant:
                     "answer": "Unavailable: active employee record not found in current scope."}
 
         deterministic = _deterministic_answer(session_role, ctx)
+        lang = detect_language(q_clean)
+        # Message vocal: la langue entendue par la reconnaissance vocale prime sur le texte (souvent court).
+        if spoken_language and lang.split("-")[0] != spoken_language:
+            lang = {"ar": "ar", "pt": "pt-BR", "fr": "fr", "en": "en"}.get(spoken_language, lang)
         spec, provider = get_provider()
         result: dict[str, Any] = {"allowed": True, "role": session_role, "answer": deterministic,
-                                  "llm_used": False, "model": spec, "grounded_data": ctx}
+                                  "llm_used": False, "model": spec, "grounded_data": ctx, "language": lang}
         if provider is None:
             return result
-        res = provider.complete(SYSTEM_PROMPT, render_user_prompt(ctx, q_clean))
+        hint = LANG_NAMES[lang]
+        if lang == "ar-TN":
+            hint += ", Arabizi (Latin letters and digits)" if uses_latin_script(q_clean) else ", Arabic script"
+        res = provider.complete(SYSTEM_PROMPT, render_user_prompt(ctx, q_clean, hint))
         result["latency_s"] = round(res.latency_s, 3)
-        if res.error or not res.text or res.stop_reason == "refusal":
+        text = extract_answer(res.text)
+        if res.error or not text or res.stop_reason == "refusal":
             result["fallback_reason"] = res.error or res.stop_reason or "empty answer"
             return result
-        bad = unsupported_numbers(res.text, ctx, q_clean)
+        bad = unsupported_numbers(text, ctx, q_clean)
         if bad:
             # Garde-fou: un chiffre absent des données autorisées = réponse rejetée.
             result["fallback_reason"] = f"ungrounded numbers {bad[:5]}"
             return result
-        result["answer"] = res.text
+        result["answer"] = text
         result["llm_used"] = True
         return result
 

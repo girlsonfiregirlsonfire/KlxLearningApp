@@ -27,6 +27,7 @@ os.environ["KLX_IMPORT_DIR"] = str(_TMP / "imports")
 os.environ["KLX_INBOX_DIR"] = str(_TMP / "inbox")
 os.environ["KLX_IMPORT_INTERVAL_HOURS"] = "0"  # pas de planificateur pendant les tests
 os.environ["KLX_ASSISTANT_MODEL"] = ""  # réponses IA déterministes: tests reproductibles, sans appel réseau
+os.environ["KLX_STT_MODEL"] = "none"  # pas de chargement du modèle Whisper pendant les tests
 os.environ.pop("KLX_REQUIRE_TOKEN", None)
 sys.path.insert(0, str(ROOT / "backend"))
 

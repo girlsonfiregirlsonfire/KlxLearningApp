@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, BookOpen, CheckCircle, Database, FileUp, GraduationCap, LayoutDashboard, Settings, X } from 'lucide-react';
+import { Bell, BookOpen, CheckCircle, CloudSun, Compass, Database, FileUp, Gavel, GraduationCap, LayoutDashboard, Network, Settings, X } from 'lucide-react';
 import { useSession } from './context/SessionContext';
 import { Role } from './types/api';
 import { RoleSwitcherBar } from './components/RoleSwitcherBar';
@@ -13,8 +13,12 @@ import { IfcamAdminPage } from './pages/IfcamAdminPage';
 import { NotificationsPage } from './pages/NotificationsPage';
 import { DataQualityPage } from './pages/DataQualityPage';
 import { HrImportsPage } from './pages/HrImportsPage';
+import { ForecastPage } from './pages/ForecastPage';
+import { MobilityPage } from './pages/MobilityPage';
+import { AuditSimPage } from './pages/AuditSimPage';
+import { OrgChartPage } from './pages/OrgChartPage';
 
-type TabKey = 'dashboard' | 'mylearning' | 'catalogue' | 'approvals' | 'admin' | 'dataquality' | 'imports' | 'notifications';
+type TabKey = 'dashboard' | 'weather' | 'mobility' | 'auditsim' | 'orgchart' | 'mylearning' | 'catalogue' | 'approvals' | 'admin' | 'dataquality' | 'imports' | 'notifications';
 
 interface NavItem {
   key: TabKey;
@@ -30,6 +34,30 @@ const NAV: NavItem[] = [
     label: (r) => (r === 'Employee' ? 'My dashboard' : r === 'Manager' ? 'Team dashboard' : 'Executive dashboard'),
     icon: <LayoutDashboard className="w-4 h-4" />,
     roles: ['Employee', 'Manager', 'Training'],
+  },
+  {
+    key: 'weather',
+    label: () => 'Compliance weather',
+    icon: <CloudSun className="w-4 h-4" />,
+    roles: ['Employee', 'Manager', 'Training'],
+  },
+  {
+    key: 'mobility',
+    label: (r) => (r === 'Employee' ? 'My new role' : 'Mobility paths'),
+    icon: <Compass className="w-4 h-4" />,
+    roles: ['Employee', 'Manager', 'Training'],
+  },
+  {
+    key: 'auditsim',
+    label: () => 'Audit simulator',
+    icon: <Gavel className="w-4 h-4" />,
+    roles: ['Manager', 'Training'],
+  },
+  {
+    key: 'orgchart',
+    label: () => 'Org chart',
+    icon: <Network className="w-4 h-4" />,
+    roles: ['Employee', 'Manager', 'Training', 'Finance'],
   },
   {
     key: 'mylearning',
@@ -164,6 +192,10 @@ export const App: React.FC = () => {
         <main className="flex-1 min-w-0 pb-24">
           <div key={`${current}-${role}`} className="animate-fade-in">
             {current === 'dashboard' && <DashboardPage />}
+            {current === 'weather' && <ForecastPage />}
+            {current === 'mobility' && <MobilityPage />}
+            {current === 'auditsim' && <AuditSimPage />}
+            {current === 'orgchart' && <OrgChartPage />}
             {current === 'mylearning' && <MyLearningPage />}
             {current === 'catalogue' && <CataloguePage />}
             {current === 'approvals' && <ApprovalsPage />}

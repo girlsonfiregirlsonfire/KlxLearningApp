@@ -56,7 +56,6 @@ export const ProfileView: React.FC<{ targetEmail?: string }> = ({ targetEmail })
   const session = useSession();
   const [profile, setProfile] = useState<PersonProfile | null>(null);
   const [error, setError] = useState('');
-  const [historyLimit, setHistoryLimit] = useState(15);
 
   useEffect(() => {
     let active = true;
@@ -305,6 +304,7 @@ export const ProfileView: React.FC<{ targetEmail?: string }> = ({ targetEmail })
         ) : (
           <>
             <Table
+              pageSize={15}
               head={
                 <>
                   <Th>Activity date</Th>
@@ -317,7 +317,7 @@ export const ProfileView: React.FC<{ targetEmail?: string }> = ({ targetEmail })
                 </>
               }
             >
-              {profile.history.slice(0, historyLimit).map((h, i) => (
+              {profile.history.map((h, i) => (
                 <tr key={`${h.source}-${i}`}>
                   <td className="py-1.5 px-3">{h.activity_date || '—'}</td>
                   <td className="py-1.5 px-3">{h.provider}</td>
@@ -332,11 +332,6 @@ export const ProfileView: React.FC<{ targetEmail?: string }> = ({ targetEmail })
                 </tr>
               ))}
             </Table>
-            {profile.history.length > historyLimit && (
-              <button onClick={() => setHistoryLimit((n) => n + 30)} className={`${btn.secondary} mt-2`}>
-                Show more
-              </button>
-            )}
           </>
         )}
       </Card>

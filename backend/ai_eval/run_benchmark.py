@@ -25,7 +25,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from ai_assistant import _deterministic_answer, _load_key_file, role_of_context  # noqa: E402
-from assistant_context import SYSTEM_PROMPT, render_user_prompt  # noqa: E402
+from assistant_context import SYSTEM_PROMPT, extract_answer, render_user_prompt  # noqa: E402
 from llm_providers import LlmResult, make_provider  # noqa: E402
 
 DECLINE_RE = re.compile(
@@ -173,11 +173,12 @@ def main() -> None:
             for rep in range(args.repeat):
                 for i, case in enumerate(cases, 1):
                     res = provider.complete(SYSTEM_PROMPT, render_user_prompt(case["context"], case["question"]))
-                    sc = score(case, res.text) if not res.error else {
+                    answer = extract_answer(res.text)  # même extraction que la production
+                    sc = score(case, answer) if not res.error else {
                         "passed": False, "facts_matched": 0, "facts_total": len(case["expect"]["facts"]),
                         "declined": False, "forbidden_hits": [], "unsupported_numbers": []}
                     row = {"model": model, "rep": rep, "id": case["id"], "category": case["category"],
-                           "question": case["question"], "answer": res.text, "error": res.error,
+                           "question": case["question"], "answer": answer, "error": res.error,
                            "latency_s": round(res.latency_s, 3), "input_tokens": res.input_tokens,
                            "output_tokens": res.output_tokens, "stop_reason": res.stop_reason,
                            "cost_usd": res.cost_usd(model), **sc}

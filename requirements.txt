@@ -19,3 +19,4 @@ typing_extensions==4.16.0
 tzdata==2026.6
 uvicorn==0.56.0
 anthropic==2.20.0
+faster-whisper==1.2.1

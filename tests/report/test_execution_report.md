@@ -1,10 +1,10 @@
 # KLX Learning Hub — Test execution report (AT01–AT17)
 
-- Executed: 2026-12-12 12:15 UTC
+- Executed: 2026-12-12 13:41 UTC
 - Specification: KLX_Learning_Hub_Functional_Design_V4.0, section 2 (Given / When / Then quoted below)
 - Environment: each test runs on a fresh isolated copy of the initialized baseline snapshot (FD section 4.1); baseline outputs are never edited
 - Reference date: 2026-12-10 unless a test changes it on its isolated copy
-- Result: **17/17 acceptance cases passed**, 65/65 automated tests passed
+- Result: **17/17 acceptance cases passed**, 90/90 automated tests passed
 - How to reproduce: `.venv/bin/python -m pytest tests` from the project root (this file is regenerated)
 
 ## Summary
@@ -215,7 +215,7 @@
 
 | Test | Actor / role | Result | What it checks | Observed evidence |
 |---|---|---|---|---|
-| `test_at14_audit_trail_and_scoped_exports` | Training, Manager, Employee | **PASS** | The audit trail keeps actor, time and before/after details; exports are restricted to the user's scope and avoid unnecessary personal data. | UPDATE_CONFIG by pedro.almeida.luar.00030@example.invalid at 2026-12-12T12:13:14.552358Z with before/after; Manager export 56 rows without names/emails |
+| `test_at14_audit_trail_and_scoped_exports` | Training, Manager, Employee | **PASS** | The audit trail keeps actor, time and before/after details; exports are restricted to the user's scope and avoid unnecessary personal data. | UPDATE_CONFIG by pedro.almeida.luar.00030@example.invalid at 2026-12-12T13:39:12.925115Z with before/after; Manager export 56 rows without names/emails |
 | `test_at14_trace_directory_field_to_sources` | Training, Manager | **PASS** | A directory field is traced to its previous value, the HR source row (file and row number) and the movement that changed it; only Training may trace. | I9000278 Code X000045 → K000045: HR row 46 of KLx360_Employee_ 18 Nov 2026 15_15.xlsx, movement M002 Internalization (applied) |
 
 *Not covered or limits:* Tracing a KPI to its contributing records is available through the per-BU and per-employee breakdowns and the compliance export, not through a dedicated record-level drill-down.

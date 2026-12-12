@@ -289,8 +289,8 @@ export const DataQualityPage: React.FC = () => {
           {anomalies.length === 0 ? (
             <Empty>No anomaly.</Empty>
           ) : (
-            <Table maxH="max-h-80" head={<><Th>Source · row</Th><Th>Column</Th><Th>Finding</Th></>}>
-              {anomalies.slice(0, 200).map((a, i) => (
+            <Table maxH="max-h-80" pageSize={200} head={<><Th>Source · row</Th><Th>Column</Th><Th>Finding</Th></>}>
+              {anomalies.map((a, i) => (
                 <tr key={i}>
                   <td className="py-2 px-3 whitespace-nowrap">
                     <div className="font-medium text-slate-800">{a.dataset_label}</div>
