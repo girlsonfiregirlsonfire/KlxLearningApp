@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AlarmClock, Bell, BellRing, BookOpen, CheckCircle2, Clock, Sparkles, UserPlus, XCircle } from 'lucide-react';
+import { AlarmClock, Bell, BellRing, BookOpen, CheckCircle2, Clock, FileUp, Sparkles, UserPlus, XCircle } from 'lucide-react';
 import { useSession } from '../context/SessionContext';
 import { apiFetch } from '../api/client';
 import { NotificationItem } from '../types/api';
@@ -14,6 +14,7 @@ const CATEGORY: Record<string, { label: string; icon: React.ReactNode; tone: str
   request_rejected: { label: 'Request rejected', icon: <XCircle className="w-4 h-4" />, tone: 'bg-rose-50 text-rose-800' },
   manager_reminder: { label: 'Manager reminder', icon: <BellRing className="w-4 h-4" />, tone: 'bg-amber-50 text-amber-800' },
   status_at_risk: { label: 'At risk', icon: <AlarmClock className="w-4 h-4" />, tone: 'bg-amber-50 text-amber-800' },
+  import_review: { label: 'Data file import', icon: <FileUp className="w-4 h-4" />, tone: 'bg-brand-50 text-brand-800' },
   status_overdue: { label: 'Overdue', icon: <AlarmClock className="w-4 h-4" />, tone: 'bg-rose-50 text-rose-800' },
 };
 const FALLBACK = { label: 'Notification', icon: <Bell className="w-4 h-4" />, tone: 'bg-slate-100 text-slate-700' };

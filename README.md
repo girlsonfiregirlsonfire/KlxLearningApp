@@ -55,6 +55,48 @@ from `data/`. The isolated test copy is never saved, and **Restore baseline** de
 - `KLX_STATE_DIR` sets another location for the state file.
 - `KLX_PERSIST=0` turns saving off.
 
+## Weekly data files (employee and training files)
+
+These three files change every week. The app takes each new version, checks it and shows what changed before it is used.
+
+**Two ways to bring a new file**
+- *Training* role → **Employee files** tab → *Upload files* (several files at once is fine).
+- Or drop the files in the inbox folder `data/inbox/` (change it with `KLX_INBOX_DIR`). The backend checks this folder every `KLX_IMPORT_INTERVAL_HOURS` hours (default 24; `0` turns it off). *Check inbox now* runs the same check at once.
+
+**Training files** follow the same flow:
+- *Snapshot* files: the new version replaces the one in use. These are the IFCAM training extract (`..._Extract_IFCAM...csv`, `;` separator), `Supplementary_Learning_Activity`, `Training_Catalogue`, `PIFOR_Course_Mapping` (.csv) and `IFCAM_PIFOR_Training_List` (.xlsx).
+- *Period* exports: `LinkedIn_LearnerDetail_01Nov2026-30Nov2026.csv` and `Pluralsight_CourseSummary_202611.csv`.
+  - The period is read from the file name.
+  - A new period is **added** to the ones already imported, so the hours of each month add up.
+  - A file for a period already imported replaces only that period.
+  - A file whose period overlaps another one is rejected, because hours would be counted twice.
+  - A Pluralsight file with rows for another month is rejected.
+- Checks:
+  - a file whose rows drop by more than 20% is rejected;
+  - a completed training that disappears or is no longer completed is a warning, so it never goes in automatically;
+  - courses or PIFOR rules removed are a warning.
+- Catalogue:
+  - a course created or edited in the application keeps the application version, and the preview says so;
+  - a course missing from the new file stays, but inactive, so no assignment points to an unknown course.
+- Training_Assignments, Training_Requests, Training_Approvals, Certifications, Learning_Path_Assignments and Platform_Access are managed inside the application. They are refused as imports, so work done in the application is never overwritten.
+- The audit event is `IMPORT_TRAINING_FILE`. It records the learning records and the completions before and after the import.
+
+**File names** must contain `KLx360_Employee` (.xlsx), `Employee_Contract_History` (.csv) or `Employee_Movements` (.csv). Put the extract date in the name (`25 Nov 2026`, `2026-11-25` or `20261125`). Without it, the file's own time is used.
+
+**Checks on every file**
+- Required columns present; the file can be read.
+- Rejected: a file older than the one in use; a file where the headcount or the number of active people drops by more than 20% (a cut-off extract); in the movements file, a past movement that was changed or removed (the file must only grow).
+- The same file twice is shown as *Already imported* and does nothing.
+
+**What you see before import**: people added, removed and changed, field by field (before → after). The tool also checks that every row of the file is accounted for: compared, blank, without key or repeated. You can download all changes as CSV.
+
+**Applying**
+- The scheduled check applies a file on its own only when it has no error and no warning. Any other file waits in the tab, and the Training role gets a notification.
+- On import, every population figure, dashboard and compliance status is recalculated from the new files. Assignments, approvals and settings are kept. The import is written to the audit trail with the change counts and the active headcount before and after.
+- Movements dated on or before the HR extract date are already in the HR file and are not applied again. The same goes for a *New Joiner* who is already in the HR file. So no one is counted twice.
+
+**Where files are kept**: `data/imports/` holds every applied version with its SHA-256 and a change report, plus `registry.json` (change it with `KLX_IMPORT_DIR`). These folders hold personal data and are in `.gitignore`.
+
 ## Tests (AT01–AT17)
 
 ```bash

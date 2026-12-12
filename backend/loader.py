@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -86,11 +86,23 @@ def load_excel_sheet(xlsx_path: Path, sheet_name: str | None = None) -> tuple[pd
     if not rows:
         return pd.DataFrame(), diagnostics
     headers = [str(h).strip() if h is not None else f"col_{i}" for i, h in enumerate(rows[0])]
+    # A date column may hold Excel serial numbers (cell saved without a date format): convert them.
+    date_cols = {i for i, h in enumerate(headers) if "date" in h.lower() or h.lower() in {"datum"}}
+    serial_fixed = 0
     records = []
     for idx, r in enumerate(rows[1:], start=2):
-        rec = {headers[i]: (r[i] if i < len(r) else None) for i in range(len(headers))}
+        rec = {}
+        for i in range(len(headers)):
+            v = r[i] if i < len(r) else None
+            if i in date_cols and isinstance(v, (int, float)) and not isinstance(v, bool) and 1 <= v < 2958466:
+                v = datetime(1899, 12, 30) + timedelta(days=float(v))
+                serial_fixed += 1
+            rec[headers[i]] = v
         rec["_row_number"] = idx
         records.append(rec)
+    if serial_fixed:
+        diagnostics.append({"file": xlsx_path.name, "level": "info",
+                            "message": f"Converted {serial_fixed} Excel serial number(s) in date columns to dates"})
     return pd.DataFrame(records), diagnostics
 
 

@@ -5,6 +5,8 @@ import dataclasses
 import io
 import os
 import secrets
+import threading
+import time
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,7 @@ from pydantic import BaseModel
 from ai_assistant import RoleAwareAiAssistant
 from compliance import BusinessRulesConfig, ComplianceAndKpiEngine
 import data_quality as dq
+import hr_import
 from identity import IdentityAndActivityEngine
 from ifcam_sync import IfcamSyncEngine, clean_str, write_ifcam_outputs
 from persistence import StateStore
@@ -231,6 +234,22 @@ class HubRuntime:
         self.ref_dir, self.comp_dir, self.out_dir = _resolve_paths()
         project_root = Path(os.environ.get("KLX_PROJECT_ROOT", Path(__file__).resolve().parent.parent))
         self.store = StateStore.from_env(project_root)
+        # Fichiers employés mis à jour chaque semaine: la version active vient du registre d'import.
+        self.imports = hr_import.ImportRegistry.from_env(project_root, {
+            "hr": self.ref_dir / "KLx360_Employee_ 18 Nov 2026 15_15.xlsx",
+            "history": self.comp_dir / "Employee_Contract_History.csv",
+            "movements": self.comp_dir / "Employee_Movements.csv",
+            # Fichiers formation mis à jour régulièrement (instantané ou export par période).
+            "ifcam": self.ref_dir / "20261118_Extract_IFCAM - Copia.csv",
+            "linkedin": self.ref_dir / "LinkedIn_LearnerDetail_30Sep2026-31Oct2026.csv",
+            "pluralsight": self.ref_dir / "Pluralsight_CourseSummary_202610.csv",
+            "supp": self.comp_dir / "Supplementary_Learning_Activity.csv",
+            "catalogue": self.comp_dir / "Training_Catalogue.csv",
+            "pifor_map": self.comp_dir / "PIFOR_Course_Mapping.csv",
+            "pifor_list": self.ref_dir / "IFCAM_PIFOR_Training_List_2026.xlsx",
+        })
+        self.imports.extra_checks = self.import_context_checks
+        self.reload_lock = threading.RLock()
         self.snapshots = SnapshotManager()
         self.state: ApplicationState | None = None
         self.isolated_state: ApplicationState | None = None
@@ -253,24 +272,28 @@ class HubRuntime:
         cols_28 = read_ifcam_spec_columns(self.ref_dir / "DetailsColonnes_FichierFluxAnnuaireIFCAM.xlsx")
         df_prev, d = load_csv_auto(self.ref_dir / "generic_KLx_AC_PIFOR_20261106.csv", sep=";")
         diags.extend(d)
-        df_hr, d = load_excel_sheet(self.ref_dir / "KLx360_Employee_ 18 Nov 2026 15_15.xlsx", "Sheet1")
+        df_hr, d = hr_import.load_frame("hr", self.imports.active_path("hr"))
         diags.extend(d)
         df_struct, d = load_excel_sheet(self.ref_dir / "Referencial_IFCAM_Structure_2026.xlsx", "Sheet1")
         diags.extend(d)
-        df_pifor_list, d = load_excel_sheet(self.ref_dir / "IFCAM_PIFOR_Training_List_2026.xlsx")
+        df_pifor_list, d = hr_import.load_frame("pifor_list", self.imports.active_path("pifor_list"))
         diags.extend(d)
-        df_ifcam, d = load_csv_auto(self.ref_dir / "20261118_Extract_IFCAM - Copia.csv", sep=";")
+        df_ifcam, d = hr_import.load_frame("ifcam", self.imports.active_path("ifcam"))
         diags.extend(d)
-        df_li, d = load_csv_auto(self.ref_dir / "LinkedIn_LearnerDetail_30Sep2026-31Oct2026.csv", sep=",")
+        # Exports par période: toutes les périodes importées, chaque ligne garde son fichier d'origine.
+        df_li, d = hr_import.load_period_frames("linkedin", self.imports.period_files("linkedin"))
         diags.extend(d)
-        df_ps, d = load_csv_auto(self.ref_dir / "Pluralsight_CourseSummary_202610.csv", sep=",")
+        df_ps, d = hr_import.load_period_frames("pluralsight", self.imports.period_files("pluralsight"))
         diags.extend(d)
 
-        df_hist, d = load_csv_auto(self.comp_dir / "Employee_Contract_History.csv", sep=",")
+        df_hist, d = hr_import.load_frame("history", self.imports.active_path("history"))
         diags.extend(d)
-        df_mov, d = load_csv_auto(self.comp_dir / "Employee_Movements.csv", sep=",")
+        df_mov_all, d = hr_import.load_frame("movements", self.imports.active_path("movements"))
         diags.extend(d)
-        df_pifor_map, d = load_csv_auto(self.comp_dir / "PIFOR_Course_Mapping.csv", sep=",")
+        # Mouvements déjà contenus dans l'extraction RH (ou nouvel arrivant déjà présent): jamais appliqués deux fois.
+        df_mov, d = hr_import.effective_movements(df_mov_all, df_hr, self.imports.active_extract("hr"))
+        diags.extend(d)
+        df_pifor_map, d = hr_import.load_frame("pifor_map", self.imports.active_path("pifor_map"))
         diags.extend(d)
         df_asg, d = load_csv_auto(self.comp_dir / "Training_Assignments.csv", sep=",")
         diags.extend(d)
@@ -282,9 +305,9 @@ class HubRuntime:
         diags.extend(d)
         df_access, d = load_csv_auto(self.comp_dir / "Platform_Access.csv", sep=",")
         diags.extend(d)
-        df_supp, d = load_csv_auto(self.comp_dir / "Supplementary_Learning_Activity.csv", sep=",")
+        df_supp, d = hr_import.load_frame("supp", self.imports.active_path("supp"))
         diags.extend(d)
-        df_cat, d = load_csv_auto(self.comp_dir / "Training_Catalogue.csv", sep=",")
+        df_cat, d = hr_import.load_frame("catalogue", self.imports.active_path("catalogue"))
         diags.extend(d)
         df_paths, d = load_csv_auto(self.comp_dir / "Learning_Paths.csv", sep=",")
         diags.extend(d)
@@ -303,6 +326,8 @@ class HubRuntime:
             "df_ps": df_ps,
             "df_hist": df_hist,
             "df_mov": df_mov,
+            "df_mov_all": df_mov_all,
+            "source_files": {k: ", ".join(f.name for f in self.imports.active_files(k)) for k in hr_import.KINDS},
             "df_pifor_map": df_pifor_map,
             "df_asg": df_asg,
             "df_reqs": df_reqs,
@@ -427,6 +452,71 @@ class HubRuntime:
         st.workflows.track_compliance_transitions(summaries, st.identity)
         return summaries
 
+    def reload_sources(self) -> ApplicationState:
+        """Re-read the source files after an import and recalculate, keeping config and every workflow.
+        Same path as a restart: new baseline from the files, then the saved work on top."""
+        with self.reload_lock:
+            old = self.state
+            self._raw_cache = {}
+            _DQ_CACHE.clear()
+            st = self.initialize_baseline(write_files=True)
+            if old is not None:
+                from_file = st.workflows.catalogue
+                st.workflows = old.workflows
+                st.workflows.catalogue = hr_import.merge_catalogue(
+                    from_file, old.workflows.catalogue, self.catalogue_edited_in_app(old))
+                st.config = old.config
+                self.recalculate_state(st)
+            self.isolated_state = None
+            self.store.save(st.config, st.workflows)
+            return st
+
+    @staticmethod
+    def catalogue_edited_in_app(st: ApplicationState | None) -> set[str]:
+        if st is None:
+            return set()
+        return {e.entity_id for e in st.workflows.audit_log
+                if e.action in hr_import.CATALOGUE_APP_ACTIONS and e.entity_type == "Course"}
+
+    def import_context_checks(self, kind: str, cmp: dict[str, Any]) -> list[str]:
+        """Warnings that need the application state; shown in the preview, they also stop the automatic import."""
+        if kind != "catalogue" or self.state is None:
+            return []
+        edited = {c.lower(): c for c in self.catalogue_edited_in_app(self.state)}
+        keys = cmp.get("changed_keys", {})
+        touched = sorted({edited[k] for k in keys.get("modified", []) + keys.get("removed", []) if k in edited})
+        if not touched:
+            return []
+        return [f"{len(touched)} course(s) changed by this file were edited in the application "
+                f"({', '.join(touched[:5])}): the application version is kept for them."]
+
+    def apply_import(self, candidate_id: str, actor: str, role: str) -> dict[str, Any]:
+        with self.reload_lock:
+            def counts(state: ApplicationState | None) -> dict[str, int | None]:
+                if state is None:
+                    return {"active_people": None, "learning_records": None, "completed_records": None}
+                acts = state.identity.activities
+                return {"active_people": sum(1 for e in state.identity.employees.values() if e.is_active),
+                        "learning_records": len(acts), "completed_records": sum(1 for a in acts if a.is_completed)}
+
+            before = counts(self.state)
+            entry = self.imports.apply(candidate_id, actor)
+            st = self.reload_sources()
+            after = counts(st)
+            entry["active_headcount"] = {"before": before["active_people"], "after": after["active_people"]}
+            entry["learning_records"] = {"before": before["learning_records"], "after": after["learning_records"],
+                                         "completed_before": before["completed_records"],
+                                         "completed_after": after["completed_records"]}
+            action = "IMPORT_TRAINING_FILE" if entry.get("group") == "training" else "IMPORT_EMPLOYEE_FILE"
+            st.workflows.record_audit(actor, role, action, entry["kind"], entry["import_id"], {
+                "file": entry["name"], "sha256": entry["sha256"], "extract_date": entry.get("extract_date"),
+                "period": entry.get("period"), "previous": entry.get("previous"),
+                "changes": entry.get("changes_summary"), "active_headcount": entry["active_headcount"],
+                "learning_records": entry["learning_records"], "warnings": entry.get("warnings", []),
+            })
+            self.store.save(st.config, st.workflows)
+            return entry
+
 
 runtime = HubRuntime()
 
@@ -434,7 +524,53 @@ runtime = HubRuntime()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     on_startup()
+    stop = threading.Event()
+    hours = float(os.environ.get("KLX_IMPORT_INTERVAL_HOURS", "24") or 0)
+    if hours > 0:
+        threading.Thread(target=_import_scheduler, args=(stop, hours), daemon=True, name="hr-import").start()
     yield
+    stop.set()
+
+
+IMPORT_STATUS: dict[str, Any] = {"last_check": None, "next_check": None, "interval_hours": None, "last_result": None}
+
+
+def run_inbox_check(actor: str = "scheduler", role: str = "System") -> list[dict[str, Any]]:
+    """Preview every file waiting in the inbox; apply on its own only a file with no error and no warning.
+    Anything else waits in Pending for Training, who is notified."""
+    st = runtime._require_state(isolated=False)
+    results = []
+    for cand in runtime.imports.scan_inbox(st.config.reference_date, actor=actor):
+        if hr_import.auto_apply_allowed(cand):
+            entry = runtime.apply_import(cand["candidate_id"], actor, role)
+            results.append({"name": cand["name"], "status": "applied", "import_id": entry["import_id"]})
+        else:
+            results.append({"name": cand["name"], "status": cand["status"]})
+            if cand["status"] in {"ready", "rejected"}:
+                st = runtime._require_state(isolated=False)
+                for em in {e for e in [DEMO_SESSIONS.get("Training")] if e}:
+                    st.workflows.push_notification(
+                        em, "Training", "import_review",
+                        f"Data file to review: {cand['name']}",
+                        ("Waiting for your review before import." if cand["status"] == "ready"
+                         else "Rejected: " + "; ".join(cand["errors"][:2])),
+                        cand["candidate_id"], f"IMPORT|{cand['candidate_id']}")
+                runtime.store.save(st.config, st.workflows)
+    IMPORT_STATUS["last_check"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    IMPORT_STATUS["last_result"] = results
+    return results
+
+
+def _import_scheduler(stop: threading.Event, hours: float) -> None:
+    IMPORT_STATUS["interval_hours"] = hours
+    while not stop.is_set():
+        IMPORT_STATUS["next_check"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + hours * 3600))
+        if stop.wait(hours * 3600):
+            return
+        try:
+            run_inbox_check()
+        except Exception as exc:  # never let the scheduler die silently
+            IMPORT_STATUS["last_result"] = [{"status": "error", "message": str(exc)}]
 
 
 app = FastAPI(title="KLX Learning Hub API", version="4.0", lifespan=lifespan)
@@ -732,12 +868,12 @@ def ifcam_trace(
     hr_fields = ["Full Name", "Employee Type", "Internal KLx", "External KLx", "Business Unit", "Team", "Email K Lx",
                  "Job Title", "Role", "Manager", "Manager Email", "Entry Date", "Internalization Date", "Leave Date", "Is Active"]
     hr_rows = [
-        {"source_file": "KLx360_Employee_ 18 Nov 2026 15_15.xlsx", "source_row": int(r["_row_number"]),
+        {"source_file": raw.get("source_files", {}).get("hr", "KLx360 Employee"), "source_row": int(r["_row_number"]),
          **{f: _plain(r.get(f)) for f in hr_fields}}
         for _, r in hr_match.iterrows()
     ]
 
-    df_mov = raw["df_mov"]
+    df_mov = raw.get("df_mov_all", raw["df_mov"])
     mov_rows = []
     for idx, m in df_mov.iterrows():
         before_id = clean_str(m.get("EmployeeExternalIDBefore"))
@@ -745,7 +881,7 @@ def ifcam_trace(
         after = clean_str(m.get("AfterJSON"))
         if before_id == xid or (before_mail and before_mail in emails) or any(c and c in after for c in codes):
             mov_rows.append({
-                "source_file": "Employee_Movements.csv", "source_row": int(idx) + 2,
+                "source_file": raw.get("source_files", {}).get("movements", "Employee_Movements.csv"), "source_row": int(idx) + 2,
                 "MovementID": clean_str(m.get("MovementID")), "Scenario": clean_str(m.get("Scenario")),
                 "EffectiveDate": clean_str(m.get("EffectiveDate")), "BeforeJSON": clean_str(m.get("BeforeJSON")),
                 "AfterJSON": after, "applied": clean_str(m.get("MovementID")) in (st.applied_movement_ids or set()),
@@ -1497,6 +1633,91 @@ def data_quality_export(
         df, _ = dq.cleaned_with_suggestions(raw, dataset, rep["rules"])
         return _csv_response(df.to_dict("records"), list(df.columns), f"{dataset.removeprefix('df_')}_cleaned.csv")
     raise HTTPException(status_code=404, detail="Unknown data-quality export")
+
+
+# ------------------------------------------------------------------ weekly employee-file imports (Training)
+
+
+def _import_view() -> dict[str, Any]:
+    reg = runtime.imports
+    st = runtime._require_state(isolated=False)
+    return {
+        "active": [f.to_dict() for k in hr_import.KINDS for f in reg.active_files(k)],
+        "pending": reg.pending(),
+        "history": list(reversed(reg.data["history"][-50:])),
+        "inbox": str(reg.inbox),
+        "schedule": IMPORT_STATUS,
+        "active_headcount": sum(1 for e in st.identity.employees.values() if e.is_active),
+        "reference_date": st.config.reference_date.isoformat(),
+        "auto_apply_rule": "The weekly check applies a file on its own only when it has no error and no warning; "
+                           "otherwise it waits here for review.",
+    }
+
+
+@app.get("/api/imports")
+def imports_overview(session: Session = Depends(current_session)) -> dict[str, Any]:
+    require_role(session, "Training")
+    return _import_view()
+
+
+@app.post("/api/imports/upload")
+async def imports_upload(request: Request, filename: str = Query(..., min_length=3, max_length=200),
+                         session: Session = Depends(current_session)) -> dict[str, Any]:
+    """Upload one employee or training file as the raw request body; it is validated and compared, never applied here."""
+    require_role(session, "Training")
+    body = await request.body()
+    if not body:
+        raise HTTPException(status_code=400, detail="Empty file")
+    if len(body) > hr_import.MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File too large")
+    safe = Path(filename).name
+    incoming = runtime.imports.root / "incoming"
+    incoming.mkdir(parents=True, exist_ok=True)
+    tmp = incoming / f"{secrets.token_hex(6)}_{safe}"
+    tmp.write_bytes(body)
+    try:
+        st = runtime._require_state(isolated=False)
+        cand = runtime.imports.preview(tmp, st.config.reference_date, original_name=safe, actor=session.email)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return cand
+
+
+@app.post("/api/imports/scan")
+def imports_scan(session: Session = Depends(current_session)) -> dict[str, Any]:
+    """Check the inbox folder now (same rules as the weekly check)."""
+    require_role(session, "Training")
+    res = run_inbox_check(actor=session.email, role="Training")
+    return {"results": res, **_import_view()}
+
+
+@app.post("/api/imports/{candidate_id}/apply")
+def imports_apply(candidate_id: str, session: Session = Depends(current_session)) -> dict[str, Any]:
+    require_role(session, "Training")
+    try:
+        entry = runtime.apply_import(candidate_id, session.email, "Training")
+    except KeyError:
+        raise HTTPException(status_code=404, detail="No pending file with this id")
+    return {"applied": entry, **_import_view()}
+
+
+@app.post("/api/imports/{candidate_id}/discard")
+def imports_discard(candidate_id: str, session: Session = Depends(current_session)) -> dict[str, Any]:
+    require_role(session, "Training")
+    runtime.imports.discard(candidate_id, session.email)
+    return _import_view()
+
+
+@app.get("/api/imports/changes.csv")
+def imports_changes_csv(id: str = Query(...), session: Session = Depends(current_session)) -> StreamingResponse:
+    """Field-level changes of a pending file (candidate id) or of an applied import (import id)."""
+    require_role(session, "Training")
+    reg = runtime.imports
+    cand = reg.data["pending"].get(id) or reg.report(Path(id).name)
+    if not cand or not cand.get("changes"):
+        raise HTTPException(status_code=404, detail="No change report for this id")
+    return _csv_response(cand["changes"]["samples"], ["change", "key", "name", "row", "field", "before", "after"],
+                         f"employee_changes_{Path(id).name}.csv")
 
 
 @app.get("/api/export/compliance.csv")

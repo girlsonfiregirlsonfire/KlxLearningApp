@@ -25,3 +25,7 @@ backend/ai_eval/_tmp_outputs/
 
 # État de travail sauvegardé par le backend (voir backend/persistence.py)
 state/
+
+# Imports hebdomadaires des fichiers employés (données personnelles, jamais dans Git)
+data/inbox/
+data/imports/

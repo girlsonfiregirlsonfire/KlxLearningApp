@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, BookOpen, CheckCircle, Database, GraduationCap, LayoutDashboard, Settings, X } from 'lucide-react';
+import { Bell, BookOpen, CheckCircle, Database, FileUp, GraduationCap, LayoutDashboard, Settings, X } from 'lucide-react';
 import { useSession } from './context/SessionContext';
 import { Role } from './types/api';
 import { RoleSwitcherBar } from './components/RoleSwitcherBar';
@@ -12,8 +12,9 @@ import { ApprovalsPage } from './pages/ApprovalsPage';
 import { IfcamAdminPage } from './pages/IfcamAdminPage';
 import { NotificationsPage } from './pages/NotificationsPage';
 import { DataQualityPage } from './pages/DataQualityPage';
+import { HrImportsPage } from './pages/HrImportsPage';
 
-type TabKey = 'dashboard' | 'mylearning' | 'catalogue' | 'approvals' | 'admin' | 'dataquality' | 'notifications';
+type TabKey = 'dashboard' | 'mylearning' | 'catalogue' | 'approvals' | 'admin' | 'dataquality' | 'imports' | 'notifications';
 
 interface NavItem {
   key: TabKey;
@@ -58,6 +59,12 @@ const NAV: NavItem[] = [
     key: 'dataquality',
     label: () => 'Data quality',
     icon: <Database className="w-4 h-4" />,
+    roles: ['Training'],
+  },
+  {
+    key: 'imports',
+    label: () => 'Data imports',
+    icon: <FileUp className="w-4 h-4" />,
     roles: ['Training'],
   },
   {
@@ -162,6 +169,7 @@ export const App: React.FC = () => {
             {current === 'approvals' && <ApprovalsPage />}
             {current === 'admin' && <IfcamAdminPage />}
             {current === 'dataquality' && <DataQualityPage />}
+            {current === 'imports' && <HrImportsPage />}
             {current === 'notifications' && <NotificationsPage />}
           </div>
         </main>

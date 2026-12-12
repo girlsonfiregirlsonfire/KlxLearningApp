@@ -96,7 +96,7 @@ def profile_sources(raw: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         n = len(df)
         for col in df.columns:
-            if col == "_row_number":
+            if str(col).startswith("_"):
                 continue
             empty = int(_empty_mask(df[col]).sum())
             status = "complete" if empty == 0 else ("not_supplied" if empty == n else "partial")
