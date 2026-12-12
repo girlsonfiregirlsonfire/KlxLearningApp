@@ -131,6 +131,11 @@ class AiQueryPayload(BaseModel):
     question: str
     bu_filter: str | None = None
 
+class CatalogueSuggestPayload(BaseModel):
+    query: str = ""
+    max_results: int = 5
+    free_only: bool = False
+
 
 class HubRuntime:
     def __init__(self) -> None:
@@ -149,12 +154,13 @@ class HubRuntime:
         return r_clean, em_clean
 
     def _require_state(self, isolated: bool = False) -> ApplicationState:
-        if isolated:
+        is_iso = isolated is True
+        if is_iso:
             if self.isolated_state is None:
                 raise HTTPException(status_code=400, detail="No active isolated test environment")
             return self.isolated_state
         if self.state is None:
-            self.initialize_baseline()
+            self.initialize_baseline(write_files=False)
         assert self.state is not None
         return self.state
 
@@ -1013,3 +1019,149 @@ def export_compliance_csv(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": "attachment; filename=compliance_export.csv"},
     )
+
+def recommend_catalogue_with_ai(
+        self,
+        session_role: str,
+        session_email: str,
+        query: str,
+        summaries: dict[str, EmployeeComplianceSummary],
+        max_results: int = 5,
+        free_only: bool = False,
+    ) -> dict[str, Any]:
+        q_clean = clean_str(query)
+        if _contains_injection(q_clean):
+            return {
+                "allowed": False,
+                "role": session_role,
+                "explanation": "Access denied: prompt instruction override is not permitted.",
+                "suggestions": [],
+            }
+
+        actor_pid = self.id_engine.resolve_email(session_email)
+        emp = self.id_engine.employees.get(actor_pid) if actor_pid else None
+
+        already_completed_ids = {
+            a.course_id
+            for a in self.id_engine.activities
+            if actor_pid and a.person_id == actor_pid and a.is_completed
+        }
+
+        query_tokens = set(re.findall(r"[a-zA-ZÀ-ÿ0-9]{3,}", q_clean.lower()))
+        role_tokens = re.findall(r"[a-zA-ZÀ-ÿ0-9]{3,}", f"{emp.role} {emp.job_title}".lower()) if emp else []
+
+        scored_courses: list[tuple[float, dict[str, Any], list[str]]] = []
+        for c in self.wf_engine.catalogue.values():
+            if not c.get("Active"):
+                continue
+            cost = float(c.get("CostEUR") or 0.0)
+            if free_only and cost > 0.0:
+                continue
+
+            cid = clean_str(c.get("CourseID"))
+            title = _sanitize_source_text(c.get("Title", ""))
+            category = _sanitize_source_text(c.get("Category", ""))
+            provider = _sanitize_source_text(c.get("Provider", ""))
+            url = clean_str(c.get("ExternalURL"))
+
+            if not provider or not url:
+                continue
+
+            haystack = f"{cid} {title} {category} {provider}".lower()
+            score = 0.0
+            reasons: list[str] = []
+
+            matched_q = [t for t in query_tokens if t in haystack]
+            if matched_q:
+                score += 3.0 * len(matched_q)
+                reasons.append(f"Matches query terms: {', '.join(sorted(matched_q))}")
+
+            matched_r = [t for t in set(role_tokens) if t in haystack]
+            if matched_r and session_role == "Employee":
+                score += 1.0 * len(matched_r)
+                reasons.append(f"Aligned with role/title ({', '.join(sorted(matched_r))})")
+
+            if cid not in already_completed_ids:
+                score += 0.5
+            else:
+                reasons.append("Already completed previously")
+
+            if not query_tokens:
+                score += 1.0
+                reasons.append("Active catalogue offering")
+
+            if score > 0:
+                scored_courses.append((score, c, reasons))
+
+        scored_courses.sort(key=lambda item: (-item[0], clean_str(item[1].get("CourseID"))))
+        top = scored_courses[:max_results]
+
+        suggestions = [
+            {
+                "CourseID": c["CourseID"],
+                "Title": _sanitize_source_text(c["Title"]),
+                "Provider": c["Provider"],
+                "Category": c["Category"],
+                "DurationHours": c["DurationHours"],
+                "CostEUR": c["CostEUR"],
+                "ExternalURL": c["ExternalURL"],
+                "URLProvenance": c.get("URLProvenance", "Synthetic navigation fixture"),
+                "Reason": "; ".join(reasons) if reasons else "Active catalogue match",
+            }
+            for _, c, reasons in top
+        ]
+
+        if not suggestions:
+            explanation = (
+                "No active catalogue courses matched your criteria. "
+                "Only active entries from Training_Catalogue.csv are eligible."
+            )
+        else:
+            titles_preview = ", ".join(f"{s['CourseID']} ({s['Title']})" for s in suggestions[:3])
+            explanation = (
+                f"Found {len(suggestions)} active catalogue course(s) grounded in Training_Catalogue.csv "
+                f"(including {titles_preview}). External URLs are supplied navigation fixtures."
+            )
+
+        return {
+            "allowed": True,
+            "role": session_role,
+            "query": q_clean,
+            "grounded_source": "Training_Catalogue.csv (Active=True only)",
+            "explanation": explanation,
+            "suggestions": suggestions,
+        }
+
+
+@app.post("/api/catalogue/ai-suggest")
+def ai_suggest_catalogue(
+    payload: CatalogueSuggestPayload,
+    role: str = Query("Employee"),
+    email: str | None = Query(None),
+    isolated: bool = Query(False),
+) -> dict[str, Any]:
+    r, em = runtime._validate_session(role, email)
+    if r == "Finance":
+        raise HTTPException(status_code=403, detail="Finance role cannot access catalogue AI suggestions")
+    st = runtime._require_state(isolated=isolated)
+    raw = runtime._raw_cache or runtime._load_all_sources()
+    comp_engine = ComplianceAndKpiEngine(st.config)
+    summaries = comp_engine.evaluate_all(
+        st.identity,
+        raw["df_pifor_map"],
+        st.workflows.assignments,
+        list(st.workflows.certifications.values()),
+        raw["df_cat"],
+    )
+    assistant = RoleAwareAiAssistant(st.identity, comp_engine, st.workflows)
+    res = assistant.recommend_catalogue_with_ai(
+        session_role=r,
+        session_email=em,
+        query=payload.query,
+        summaries=summaries,
+        max_results=payload.max_results,
+        free_only=payload.free_only,
+    )
+    if not res["allowed"]:
+        raise HTTPException(status_code=403, detail=res["explanation"])
+    return res
